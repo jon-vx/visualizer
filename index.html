@@ -239,6 +239,11 @@ function fit(c, maxDpr = 2) {
 const MODES = {
   mandelbrot: {
     name: 'Mandelbrot',
+    // What drives what:
+    //   zoom speed   ← how fast you play (notes/strums per second, averaged over a few seconds)
+    //   colour       ← chord root or note; minor = cooler, major = warmer; brightness = palette spread
+    //   warp         ← each strum adds a twist + ripple that swells and fades (bigger hit = more)
+    //   glow         ← overall playing level (slow)
     init(c) {
       const gl = this.gl = c.getContext('webgl', { antialias: false, desynchronized: true, alpha: false, powerPreference: 'high-performance' });
       if (!gl) throw new Error('WebGL not available');
@@ -246,10 +251,16 @@ const MODES = {
       const fs = `
         precision highp float;
         uniform vec2 res, center;
-        uniform float scale, rot, hue, bright, level, kick, cycle;
+        uniform float scale, rot, hue, spread, glow, cycle, warp, wobble, mood, time;
         uniform int maxIt;
         void main() {
           vec2 uv = (gl_FragCoord.xy - 0.5 * res) / res.y;
+          // warp: twist that grows toward the edges + a soft ripple
+          float r = length(uv);
+          float tw = warp * 0.35 * r + wobble * 0.05 * sin(time * 6.0);
+          float ct = cos(tw), st = sin(tw);
+          uv = mat2(ct, -st, st, ct) * uv;
+          uv *= 1.0 + (warp * 0.03 + wobble * 0.01) * sin(r * 18.0 - time * 3.0);
           float cs = cos(rot), sn = sin(rot);
           uv = mat2(cs, -sn, sn, cs) * uv;
           vec2 c = center + uv * scale, z = vec2(0.);
@@ -259,12 +270,14 @@ const MODES = {
             z = vec2(z.x * z.x - z.y * z.y, 2. * z.x * z.y) + c;
             if (dot(z, z) > 256.) { n = float(k); break; }
           }
-          if (n < 0.) { gl_FragColor = vec4(vec3(kick * 0.03), 1.); return; } // inside the set
-          float sm = n - log2(log2(dot(z, z))) + 4.;           // smooth iteration count
+          if (n < 0.) { gl_FragColor = vec4(0., 0., 0., 1.); return; } // inside the set
+          float sm = n - log2(log2(dot(z, z))) + 4.;  // smooth iteration count
           float t = sm * 0.025 + hue - cycle;
-          vec3 col = 0.5 + 0.5 * cos(6.28318 * (t + vec3(0., 0.08 + bright * 0.25, 0.16 + bright * 0.5)));
+          // mood: 0 = major (warm offsets), 1 = minor (cool offsets)
+          vec3 off = mix(vec3(0.0, 0.10, 0.20), vec3(0.50, 0.58, 0.70), mood);
+          vec3 col = 0.5 + 0.5 * cos(6.28318 * (t + off * (0.6 + spread)));
           float edge = pow(clamp(sm / float(maxIt), 0., 1.), 0.5); // brighter near the boundary
-          col *= (0.25 + 0.75 * edge) * (0.55 + 0.6 * level + 0.25 * kick);
+          col *= (0.25 + 0.75 * edge) * glow;
           gl_FragColor = vec4(col, 1.);
         }`;
       const sh = (type, src) => {
@@ -272,7 +285,7 @@ const MODES = {
         if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
         return s;
       };
-      const pr = this.pr = gl.createProgram();
+      const pr = gl.createProgram();
       gl.attachShader(pr, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, fs));
       gl.linkProgram(pr); gl.useProgram(pr);
       gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
@@ -280,49 +293,60 @@ const MODES = {
       const loc = gl.getAttribLocation(pr, 'p');
       gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
       this.u = {};
-      for (const n of ['res','center','scale','rot','hue','bright','level','kick','cycle','maxIt'])
+      for (const n of ['res','center','scale','rot','hue','spread','glow','cycle','warp','wobble','mood','time','maxIt'])
         this.u[n] = gl.getUniformLocation(pr, n);
       // zoom target: seahorse valley. float32 runs out of detail around scale 1e-5,
       // so the zoom goes in and back out again.
       this.center = [-0.743643887037151, 0.131825904205330];
-      this.phase = 0; this.rot = 0; this.cycle = 0; this.hx = 1; this.hy = 0;
-      this.v = 0; this.a = 0; this.b = 0; // smoothed volume / attack / brightness
+      this.phase = 0; this.rot = 0; this.cycle = 0; this.time = 0;
+      this.hx = 1; this.hy = 0;           // hue as a point on the colour wheel (eases the short way round)
+      this.pace = 0; this.level = 0; this.spread = 0; this.mood = 0; this.warp = 0; this.wobble = 0;
     },
     draw(dt, f) {
       const gl = this.gl, c = gl.canvas;
       fit(c, 1.5);
       gl.viewport(0, 0, c.width, c.height);
+      const S = settings.smooth, k = x => 0.2 + x * S; // time constants grow with the smoothing slider
+      this.time += dt;
 
-      // louder = faster zoom; a strum gives a shove
-      // smooth the raw features for this mode (the smoothing slider sets how much)
-      const S = settings.smooth;
-      this.v = follow(this.v, f.volume, 0.02 + 0.3 * S, 0.1 + 1.5 * S, dt);
-      this.a = follow(this.a, f.attack, 0.01 + 0.15 * S, 0.1 + 1.0 * S, dt);
-      this.b = follow(this.b, f.brightness, 0.05 + 1.0 * S, 0.05 + 1.0 * S, dt);
+      // pace: how fast you're playing, 0..1 (6 notes/s = full). Long time constants = no jumps.
+      this.pace = follow(this.pace, Math.min(1, f.notesPerSec / 6), k(2), k(4), dt);
+      this.level = follow(this.level, f.intensity, k(1), k(3), dt);
 
-      this.phase += dt * (0.015 + this.v * 0.1 + this.a * 0.04);
+      this.phase += dt * (0.01 + this.pace * 0.09);
       const tri = 1 - Math.abs((this.phase % 2) - 1);              // 0 → 1 → 0
       const ease = tri * tri * (3 - 2 * tri);
       const scale = Math.exp(Math.log(3) + (Math.log(2e-5) - Math.log(3)) * ease);
-      this.rot += dt * (0.02 + this.v * 0.1);
-      this.cycle += dt * (0.03 + this.v * 0.15);
+      this.rot += dt * (0.01 + this.pace * 0.05);
+      this.cycle += dt * (0.02 + this.level * 0.08);
 
-      // pitch → colour: each note name gets its own hue, eased around the colour wheel
-      if (f.hasPitch) {
-        const pc = f.pitchClass + f.cents / 100;
-        const a = pc / 12 * Math.PI * 2, k = 1 - Math.exp(-dt / (0.03 + 0.6 * S));
-        this.hx += (Math.cos(a) - this.hx) * k; this.hy += (Math.sin(a) - this.hy) * k;
+      // colour: chord root if there's a chord, else the single note
+      const root = f.chord ? NOTE_NAMES.indexOf(f.chord.match(/^[A-G]#?/)[0]) : f.hasPitch ? f.pitchClass : -1;
+      if (root >= 0) {
+        const a = root / 12 * Math.PI * 2, e = 1 - Math.exp(-dt / k(1.5));
+        this.hx += (Math.cos(a) - this.hx) * e; this.hy += (Math.sin(a) - this.hy) * e;
       }
       const hue = Math.atan2(this.hy, this.hx) / (Math.PI * 2);
-      const maxIt = Math.round(Math.min(800, 80 + 60 * Math.log2(3 / scale)));
+      if (f.chord) this.mood = follow(this.mood, /^[A-G]#?m(?!aj)/.test(f.chord) ? 1 : 0, k(2), k(2), dt);
+      this.spread = follow(this.spread, f.brightness, k(1), k(1), dt);
 
+      // warp: each strum adds to it (stronger hit = more), then it fades out
+      if (f.onset) this.warpTarget = Math.min(1.5, (this.warpTarget || 0) + 0.25 + f.attackStrength * 0.5);
+      this.warpTarget = (this.warpTarget || 0) * Math.exp(-dt / k(1));
+      this.warp = follow(this.warp, this.warpTarget, 0.15 + 0.3 * S, k(1), dt); // swells in, never snaps
+      this.wobble = follow(this.wobble, f.vibrato, 0.3, 1, dt);
+
+      const maxIt = Math.round(Math.min(800, 80 + 60 * Math.log2(3 / scale)));
       const u = this.u;
       gl.uniform2f(u.res, c.width, c.height);
       gl.uniform2f(u.center, this.center[0], this.center[1]);
       gl.uniform1f(u.scale, scale); gl.uniform1f(u.rot, this.rot);
-      gl.uniform1f(u.hue, hue); gl.uniform1f(u.bright, this.b);
-      gl.uniform1f(u.level, this.v); gl.uniform1f(u.kick, this.a);
-      gl.uniform1f(u.cycle, this.cycle); gl.uniform1i(u.maxIt, maxIt);
+      gl.uniform1f(u.hue, hue); gl.uniform1f(u.spread, this.spread);
+      gl.uniform1f(u.glow, 0.55 + 0.6 * this.level);
+      gl.uniform1f(u.cycle, this.cycle);
+      gl.uniform1f(u.warp, this.warp); gl.uniform1f(u.wobble, this.wobble);
+      gl.uniform1f(u.mood, this.mood); gl.uniform1f(u.time, this.time);
+      gl.uniform1i(u.maxIt, maxIt);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
   },
