@@ -372,7 +372,10 @@ const MODES = {
       const ease = tri * tri * (3 - 2 * tri);
       const scale = Math.exp(Math.log(3) + (Math.log(2e-5) - Math.log(3)) * ease);
       this.rot += dt * (0.01 + this.pace * 0.05);
-      this.cycle += dt * (0.004 + this.level * 0.015); // slow drift, so colours hold steady on a chord
+      // colours sway gently around a fixed spot instead of drifting, so coming back
+      // to a chord looks the same as the last time you played it
+      this.sway = (this.sway || 0) + dt * (0.15 + this.level * 0.3);
+      this.cycle = 0.04 * Math.sin(this.sway);
 
       // colour: palette from the chord (or the single note), crossfading to it
       // chord palette; single-note palette only once there's been no chord for a moment
