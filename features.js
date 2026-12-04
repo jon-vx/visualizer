@@ -132,11 +132,11 @@ export class Features {
       missPenalty: 0.3,  // penalty for chord notes that aren't there
       costScale: 1.5,      // scales how much evidence fancier chords need (see CHORDS)
       bassBonus: 0.05,    // bonus when the bass is the root, penalty when it's not in the chord
-      switchMargin: 0.05,// how much better a new chord must be to switch mid-strum
+      switchMargin: 0.03,// how much better a new chord must score to count as winning
       skipAttack: 0.07,   // seconds to ignore after each attack (pick noise)
-      minFrames: 3,      // chord readings needed before naming a chord
-      freeTime: 0.5,     // seconds after a strum during which the chord changes more easily
-      earlyMargin: 0.02, // how much better a new chord must be during that time (stops flicker)
+      minFrames: 2,      // chord readings needed before naming a chord
+      confirm: 2,        // readings in a row a new chord must win before switching
+      memory: 0.3,       // seconds of evidence the chord detector remembers
       carry: 0.5,        // how much of the previous strum's evidence carries into the next
       window: 8192,      // samples the chord detector listens to (8192 = 170 ms at 48 kHz)
       every: 2,          // check the chord every N frames
@@ -146,6 +146,7 @@ export class Features {
     this.singleShare = 0; this.singleAvg = 0;
     this.acc = new Float32Array(12);     // notes collected over the current strum
     this.bassAcc = new Float32Array(12); // lowest notes collected over the current strum
+    this.rival = ''; this.rivalCount = 0;
     this.accOnset = -1; this.strumStart = -1; this.accFrames = 0; this.lastPlaying = -Infinity;
 
     this.f = initialFeatures();
@@ -417,7 +418,9 @@ export class Features {
       this.singleAvg = this.accFrames ? this.singleAvg * 0.7 + this.singleShare * 0.3 : this.singleShare;
       const fm = Math.max(...this.frameChroma);
       if (fm > 0) {
-        for (let i = 0; i < 12; i++) acc[i] += this.frameChroma[i] / fm;
+        // evidence fades over ~memory seconds, so a chord change without a new strum still shows up fast
+        const keep = Math.exp(-dt / o.memory);
+        for (let i = 0; i < 12; i++) { acc[i] = acc[i] * keep + this.frameChroma[i] / fm; this.bassAcc[i] *= keep; }
         if (bass) this.bassAcc[bass % 12] += 1;
         this.accFrames++;
       }
@@ -467,8 +470,14 @@ export class Features {
     }
     // early in a strum, follow the best guess freely (it sharpens as the old chord fades
     // from the window); after that, only switch if the new chord clearly wins
-    const early = t - this.strumStart < o.freeTime;
-    if (!current || best.score > current.score + (early ? o.earlyMargin : o.switchMargin)) this.setChord(best);
+    // switch when a different chord wins `confirm` readings in a row (≈0.1 s), at any time.
+    // One noisy reading (e.g. right after the pick hits) can't flip it.
+    if (!current) { this.setChord(best); this.rival = ''; this.rivalCount = 0; }
+    else if (best.name !== current.name && best.score > current.score + o.switchMargin) {
+      this.rivalCount = best.name === this.rival ? this.rivalCount + 1 : 1;
+      this.rival = best.name;
+      if (this.rivalCount >= o.confirm) { this.setChord(best); this.rivalCount = 0; }
+    } else this.rivalCount = 0;
     f.chordConfidence = clamp01(best.score);
   }
 

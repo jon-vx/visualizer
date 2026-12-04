@@ -49,8 +49,8 @@ Full descriptions are at the top of `features.js`.
 
 Good to know:
 - Pitch works on single notes. On chords `hasPitch` is false; use `chord` / `chroma` instead.
-- Chords: about 89% right root + major/minor on a real acoustic recording (80% exact name),
-  named about 0.25 s after you strum.
+- Chords: about 87% right root + major/minor on a real acoustic recording (75% exact name),
+  named about 0.3 s after you strum. Changes without a new strum (letting notes ring) follow in about 0.25 s.
   Same-note chords get mixed up (Em7 vs G, Em vs Em7). The bass note is used to tell them apart.
 - Chord settings live in `feat.chordOpts` (tuned on a real recording, see Test).
 - If attacks double-trigger or miss soft notes, change `feat.sensitivity` (default 1).
