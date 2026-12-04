@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Guitar Visualizer</title>
+<link rel="icon" href="data:,">
 <style>
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: #ddd;
@@ -41,6 +42,13 @@
   .meter .peak { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; left: 0; }
   #clip { color: #555; font-weight: 600; }
   #clip.on { color: #f55; }
+  #feats .rows { grid-template-columns: 120px 1fr; }
+  .fbar { height: 6px; margin-top: 7px; background: #2a2a2a; border-radius: 3px; overflow: hidden; }
+  .fbar i { display: block; height: 100%; width: 0; background: #8ab4f8; }
+  .chroma { display: flex; gap: 2px; height: 34px; align-items: flex-end; }
+  .chroma span { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; align-items: center;
+    height: 100%; font-size: 9px; color: #777; }
+  .chroma i { display: block; width: 100%; background: #c58af9; height: 0; margin-bottom: 2px; }
 </style>
 </head>
 <body>
@@ -68,15 +76,10 @@
     <div class="k">status</div><div class="v" id="status">idle</div>
   </div>
 
-  <h2>Sound <span id="clip">CLIP</span></h2>
+  <h2>Level <span id="clip">CLIP</span></h2>
   <div class="meter"><div class="bar" id="bar"></div><div class="peak" id="peakMark"></div></div>
-  <div class="rows">
-    <div class="k">rms</div><div class="v" id="rms">-</div>
-    <div class="k">peak</div><div class="v" id="peak">-</div>
-    <div class="k">pitch</div><div class="v" id="hz">-</div>
-    <div class="k">note</div><div class="v" id="note">-</div>
-    <div class="k">brightness</div><div class="v" id="cent">-</div>
-  </div>
+
+  <div id="feats"></div>
 
   <h2>Latency</h2>
   <div class="rows">
@@ -87,15 +90,13 @@
   </div>
 </div>
 
-<script>
+<script type="module">
+import { Features, FEATURE_GROUPS, NOTE_NAMES, initialFeatures } from './features.js';
+
 const $ = id => document.getElementById(id);
-let ctx, stream, analyser, raf, timeBuf, freqBuf;
+let ctx = null, stream = null, feat = null;
+const idle = initialFeatures(); // what modes see while stopped
 let peakHold = 0, clipUntil = 0;
-// shared audio features, read by the visualizations
-// level 0..1 (smoothed loudness), bright 0..1 (tone brightness), pitch Hz (0 = none),
-// kick 0..1 (jumps to 1 on a strum/pluck attack, then decays)
-const audio = { level: 0, bright: 0, pitch: 0, kick: 0 };
-let slowRms = 0, lastOnset = 0;
 
 /* ---------- overlay ---------- */
 const panel = $('panel');
@@ -143,14 +144,7 @@ async function start() {
     }
 
     ctx = new AudioContext({ latencyHint: 'interactive' });
-    analyser = ctx.createAnalyser();
-    // 2048 samples = ~43 ms: just enough for pitch down to low E (82 Hz).
-    // level + attacks use only the newest LEVEL_WIN samples, so they react in ~5 ms.
-    analyser.fftSize = 2048;
-    analyser.smoothingTimeConstant = 0; // no built-in spectrum smoothing (it lags)
-    ctx.createMediaStreamSource(stream).connect(analyser); // not routed to speakers
-    timeBuf = new Float32Array(analyser.fftSize);
-    freqBuf = new Float32Array(analyser.frequencyBinCount);
+    feat = new Features(ctx, ctx.createMediaStreamSource(stream)); // not routed to speakers
 
     const s = track.getSettings();
     $('dev').textContent = track.label;
@@ -161,8 +155,7 @@ async function start() {
     const ms = x => (x * 1000).toFixed(1) + ' ms';
     $('latIn').textContent = s.latency != null ? ms(s.latency) : 'n/a';
     $('latCtx').textContent = ctx.baseLatency != null ? ms(ctx.baseLatency) : 'n/a';
-    $('latWin').textContent = `${ms(LEVEL_WIN / ctx.sampleRate)} level · ${ms(analyser.fftSize / ctx.sampleRate)} pitch`;
-    analyse();
+    $('latWin').textContent = `${ms(256 / ctx.sampleRate)} level · ${ms(feat.fast.fftSize / ctx.sampleRate)} pitch · ${ms(feat.slow.fftSize / ctx.sampleRate)} chords`;
   } catch (e) {
     $('status').textContent = 'error';
     setMsg(e.name + ': ' + e.message, true);
@@ -170,100 +163,57 @@ async function start() {
 }
 
 function stop() {
-  cancelAnimationFrame(raf);
   if (stream) stream.getTracks().forEach(t => t.stop());
   if (ctx) ctx.close();
-  stream = ctx = analyser = null;
-  audio.level = audio.bright = audio.pitch = audio.kick = 0;
+  stream = ctx = feat = null;
   $('status').textContent = 'idle';
 }
 
-/* ---------- analysis ---------- */
-const NOTES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
-function noteName(f) {
-  const x = 12 * Math.log2(f / 440) + 69, n = Math.round(x);
-  return { name: NOTES[n % 12] + (Math.floor(n / 12) - 1), cents: Math.round(100 * (x - n)) };
-}
-function detectPitch(buf, sr) {
-  const N = buf.length;
-  let e = 0; for (let i = 0; i < N; i++) e += buf[i] * buf[i];
-  if (Math.sqrt(e / N) < 0.01) return 0;
-  const minLag = Math.floor(sr / 1200), maxLag = Math.floor(sr / 70);
-  const corr = new Float32Array(maxLag + 2);
-  for (let lag = 0; lag <= maxLag + 1; lag = lag ? lag + 1 : minLag) {
-    let s = 0; for (let i = 0; i < N - lag; i++) s += buf[i] * buf[i + lag];
-    corr[lag] = s;
+/* ---------- feature readouts in the menu ---------- */
+const readouts = []; // { key, kind, el }
+for (const [group, items] of FEATURE_GROUPS) {
+  const h = document.createElement('h2'); h.textContent = group; $('feats').appendChild(h);
+  const rows = document.createElement('div'); rows.className = 'rows'; $('feats').appendChild(rows);
+  for (const [key, kind] of items) {
+    const k = document.createElement('div'); k.className = 'k'; k.textContent = key;
+    const v = document.createElement('div'); v.className = 'v';
+    if (kind === 'bar') v.innerHTML = '<div class="fbar"><i></i></div>';
+    if (kind === 'chroma') v.innerHTML = '<div class="chroma">' + NOTE_NAMES.map(n => `<span><i></i>${n}</span>`).join('') + '</div>';
+    rows.append(k, v);
+    readouts.push({ key, kind, el: v, fill: v.querySelector('i'), cells: v.querySelectorAll('.chroma i') });
   }
-  let best = -1, bestLag = 0;
-  for (let lag = minLag + 1; lag <= maxLag; lag++)
-    if (corr[lag] > corr[lag - 1] && corr[lag] >= corr[lag + 1] && corr[lag] > best) { best = corr[lag]; bestLag = lag; }
-  if (!bestLag || best < corr[0] * 0.3) return 0;
-  const a = corr[bestLag - 1], b = corr[bestLag], c = corr[bestLag + 1];
-  return sr / (bestLag + ((a - c) / (2 * (a - 2 * b + c)) || 0));
 }
-const db = x => x > 0 ? 20 * Math.log10(x) : -Infinity;
-const LEVEL_WIN = 256; // ~5 ms at 48 kHz
-let frame = 0, frameMs = 16.7, lastFrame = performance.now();
-
-function analyse() {
-  raf = requestAnimationFrame(analyse);
-  analyser.getFloatTimeDomainData(timeBuf);
-  analyser.getFloatFrequencyData(freqBuf);
-
-  // level from the newest samples only (end of the buffer)
-  let sum = 0, pk = 0;
-  for (let i = timeBuf.length - LEVEL_WIN; i < timeBuf.length; i++) {
-    const v = timeBuf[i]; sum += v * v; const a = Math.abs(v); if (a > pk) pk = a;
-  }
-  const rms = Math.sqrt(sum / LEVEL_WIN);
-  const now = performance.now();
-  if (pk >= 0.99) clipUntil = now + 1000;
-  peakHold = Math.max(pk, peakHold * 0.97);
-
-  let num = 0, den = 0;
-  const binHz = ctx.sampleRate / analyser.fftSize;
-  for (let i = 1; i < freqBuf.length; i++) { const m = 10 ** (freqBuf[i] / 20); num += m * i * binHz; den += m; }
-  const centroid = den ? num / den : 0;
-
-  // envelopes: jump up instantly, fall back smoothly (no lag on attacks)
-  const lvl = Math.min(1, rms * 6);
-  audio.level = lvl > audio.level ? lvl : audio.level + (lvl - audio.level) * 0.12;
-  const br = Math.min(1, Math.max(0, Math.log2(Math.max(centroid, 100) / 100) / 6));
-  audio.bright += (br - audio.bright) * (rms > 0.01 ? 0.35 : 0.05);
-
-  // onset: loudness jumps well above its recent average
-  audio.kick *= 0.88;
-  if (rms > 0.02 && rms > slowRms * 1.8 && now - lastOnset > 80) { audio.kick = 1; lastOnset = now; }
-  slowRms += (rms - slowRms) * 0.05;
-
-  if (++frame % 2 === 0) audio.pitch = detectPitch(timeBuf, ctx.sampleRate);
-
-  // frame timing
-  frameMs += ((now - lastFrame) - frameMs) * 0.05; lastFrame = now;
-
-  // panel readouts: only when visible
-  if (!panel.hidden) {
-    const pct = v => Math.max(0, Math.min(100, (db(v) + 60) / 60 * 100));
-    $('bar').style.width = pct(rms) + '%';
-    $('bar').style.background = rms > 0.5 ? '#e55' : rms > 0.2 ? '#dc5' : '#6c6';
-    $('peakMark').style.left = pct(peakHold) + '%';
-    $('clip').className = now < clipUntil ? 'on' : '';
-    $('rms').textContent = isFinite(db(rms)) ? db(rms).toFixed(1) + ' dBFS' : 'silence';
-    $('peak').textContent = isFinite(db(pk)) ? db(pk).toFixed(1) + ' dBFS' : 'silence';
-    $('cent').textContent = centroid ? Math.round(centroid) + ' Hz' : '-';
-    if (frame % 10 === 0) $('latFrame').textContent = `${frameMs.toFixed(1)} ms (${Math.round(1000 / frameMs)} fps)`;
-    if (frame % 2 === 0) {
-      if (audio.pitch) {
-        const n = noteName(audio.pitch);
-        $('hz').textContent = audio.pitch.toFixed(1) + ' Hz';
-        $('note').textContent = `${n.name} ${n.cents >= 0 ? '+' : ''}${n.cents}¢`;
-      } else { $('hz').textContent = '-'; $('note').textContent = '-'; }
+function showFeatures(f) {
+  for (const r of readouts) {
+    const x = f[r.key];
+    switch (r.kind) {
+      case 'bar': r.fill.style.width = (x * 100).toFixed(1) + '%'; break;
+      case 'chroma': r.cells.forEach((c, i) => { c.style.height = (x[i] * 100).toFixed(0) + '%'; }); break;
+      case 'db': r.el.textContent = x > -120 ? x.toFixed(1) + ' dB' : 'silence'; break;
+      case 'bool': r.el.textContent = x ? 'yes' : 'no'; break;
+      case 'sec': r.el.textContent = isFinite(x) ? x.toFixed(2) + ' s' : '-'; break;
+      case 'num': r.el.textContent = x.toFixed(1); break;
+      case 'int': r.el.textContent = String(x); break;
+      case 'bpm': r.el.textContent = x ? Math.round(x) + ' bpm' : '-'; break;
+      case 'hz': r.el.textContent = x ? x.toFixed(1) + ' Hz' : '-'; break;
+      case 'cents': r.el.textContent = (x >= 0 ? '+' : '') + x + '¢'; break;
+      default: r.el.textContent = x || '-';
     }
   }
 }
+function showLevel(f, now) {
+  const pct = d => Math.max(0, Math.min(100, (d + 60) / 60 * 100));
+  if (f.clipping) clipUntil = now + 1000;
+  peakHold = Math.max(f.peak, peakHold * 0.97);
+  $('bar').style.width = pct(f.volumeDb) + '%';
+  $('bar').style.background = f.volumeDb > -6 ? '#e55' : f.volumeDb > -14 ? '#dc5' : '#6c6';
+  $('peakMark').style.left = pct(20 * Math.log10(peakHold + 1e-9)) + '%';
+  $('clip').className = now < clipUntil ? 'on' : '';
+}
 
 /* ---------- modes ----------
-   each mode: { name, init(canvas) once, draw(dt, time) every frame }
+   each mode: { name, init(canvas) once, draw(dt, f) every frame }
+   f = the features object from features.js (f.volume, f.attack, f.pitchClass, ...)
    each gets its own canvas (a canvas can't switch between 2d and webgl) */
 
 function makeCanvas() {
@@ -329,22 +279,22 @@ const MODES = {
       this.center = [-0.743643887037151, 0.131825904205330];
       this.phase = 0; this.rot = 0; this.cycle = 0; this.hx = 1; this.hy = 0;
     },
-    draw(dt) {
+    draw(dt, f) {
       const gl = this.gl, c = gl.canvas;
       fit(c, 1.5);
       gl.viewport(0, 0, c.width, c.height);
 
       // louder = faster zoom; a strum gives a shove
-      this.phase += dt * (0.015 + audio.level * 0.12 + audio.kick * 0.08);
+      this.phase += dt * (0.015 + f.volume * 0.12 + f.attack * 0.08);
       const tri = 1 - Math.abs((this.phase % 2) - 1);              // 0 → 1 → 0
       const ease = tri * tri * (3 - 2 * tri);
       const scale = Math.exp(Math.log(3) + (Math.log(2e-5) - Math.log(3)) * ease);
-      this.rot += dt * (0.02 + audio.level * 0.15);
-      this.cycle += dt * (0.03 + audio.level * 0.2);
+      this.rot += dt * (0.02 + f.volume * 0.15);
+      this.cycle += dt * (0.03 + f.volume * 0.2);
 
       // pitch → colour: each note name gets its own hue, eased around the colour wheel
-      if (audio.pitch) {
-        const pc = ((12 * Math.log2(audio.pitch / 440) + 69) % 12 + 12) % 12;
+      if (f.hasPitch) {
+        const pc = f.pitchClass + f.cents / 100;
         const a = pc / 12 * Math.PI * 2, k = Math.min(1, dt * 15);
         this.hx += (Math.cos(a) - this.hx) * k; this.hy += (Math.sin(a) - this.hy) * k;
       }
@@ -355,8 +305,8 @@ const MODES = {
       gl.uniform2f(u.res, c.width, c.height);
       gl.uniform2f(u.center, this.center[0], this.center[1]);
       gl.uniform1f(u.scale, scale); gl.uniform1f(u.rot, this.rot);
-      gl.uniform1f(u.hue, hue); gl.uniform1f(u.bright, audio.bright);
-      gl.uniform1f(u.level, audio.level); gl.uniform1f(u.kick, audio.kick);
+      gl.uniform1f(u.hue, hue); gl.uniform1f(u.bright, f.brightness);
+      gl.uniform1f(u.level, f.volume); gl.uniform1f(u.kick, f.attack);
       gl.uniform1f(u.cycle, this.cycle); gl.uniform1i(u.maxIt, maxIt);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
@@ -365,14 +315,14 @@ const MODES = {
   ring: {
     name: 'Test ring',
     init(c) { this.g = c.getContext('2d', { desynchronized: true, alpha: false }); },
-    draw() {
+    draw(dt, f) {
       const g = this.g, c = g.canvas;
       fit(c);
       const w = c.width, h = c.height;
       g.fillStyle = 'rgba(0,0,0,0.2)'; g.fillRect(0, 0, w, h);
-      const r = Math.min(w, h) * (0.05 + audio.level * 0.4);
-      g.strokeStyle = `hsl(${220 - audio.bright * 180} 70% ${45 + audio.level * 25}%)`;
-      g.lineWidth = (1 + audio.level * 6) * (devicePixelRatio || 1);
+      const r = Math.min(w, h) * (0.05 + f.volume * 0.4);
+      g.strokeStyle = `hsl(${220 - f.brightness * 180} 70% ${45 + f.volume * 25}%)`;
+      g.lineWidth = (1 + f.volume * 6) * (devicePixelRatio || 1);
       g.beginPath(); g.arc(w / 2, h / 2, r, 0, Math.PI * 2); g.stroke();
     },
   },
@@ -399,11 +349,18 @@ modeSel.onchange = () => setMode(modeSel.value);
 let saved = null; try { saved = localStorage.getItem('mode'); } catch {}
 setMode(saved || 'mandelbrot');
 
-let last = performance.now();
+let last = performance.now(), lastFrame = last, frameMs = 16.7, uiFrame = 0;
 function frameLoop(now) {
   requestAnimationFrame(frameLoop);
   const dt = Math.min(0.1, (now - last) / 1000); last = now;
-  if (current) current.draw(dt, now / 1000);
+  const f = feat ? feat.update(now) : idle;
+  if (current) current.draw(dt, f);
+  frameMs += ((now - lastFrame) - frameMs) * 0.05; lastFrame = now;
+  if (!panel.hidden && feat) {
+    showLevel(f, now);
+    if (++uiFrame % 3 === 0) showFeatures(f);           // menu text doesn't need 60 fps
+    if (uiFrame % 15 === 0) $('latFrame').textContent = `${frameMs.toFixed(1)} ms (${Math.round(1000 / frameMs)} fps)`;
+  }
 }
 requestAnimationFrame(frameLoop);
 
