@@ -16,7 +16,7 @@ Open http://localhost:8000, click **☰** (top right), pick your input, press **
 
 ## Controls
 
-- **☰ button** or **Esc**: show/hide the menu
+- **☰ button** or **Esc**: show/hide the menu. The button hides after a second without mouse movement; move the mouse to bring it back.
 - **Mode**: pick a visual
 - **Smoothing**: 0 = reacts instantly, 1 = slow and calm
 - **Punch**: how hard each strum flashes (0 = off)
