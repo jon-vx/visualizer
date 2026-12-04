@@ -26,9 +26,10 @@ Open http://localhost:8000, click **☰** (top right), pick your input, press **
 
 - **Mandelbrot**: zooms into the Mandelbrot set
   - play faster = zoom speeds up, slow down = it eases back (no jumps per strum)
-  - chord or note = colour; minor chords cooler, major warmer
+  - the chord's notes make the colours (each note name has its own colour, root on half the bands)
+  - chord type sets the mood: major bright, minor darker, maj7 pale, sus washed out, 7th adds a contrasting accent
   - each strum = a soft twist/ripple that fades; harder hit = more warp
-  - vibrato = wobble, brighter tone = wider colour spread, playing harder = more glow
+  - vibrato = wobble, brighter tone = lighter colours, playing harder = more glow
 - **Test ring**: a circle that grows with volume. Quick check that sound is getting in.
 
 ## What the code measures

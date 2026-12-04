@@ -236,12 +236,49 @@ function fit(c, maxDpr = 2) {
   if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
 }
 
+/* ---------- chord colours ----------
+   Every note name has its own colour (C red → round the colour wheel → B).
+   A chord's palette = its notes' colours, root on half the bands.
+   The chord's quality sets saturation + lightness (its mood). */
+const QUALITY_LOOK = {
+  //        saturation, lightness
+  maj:  [0.85, 0.55],  // bright, bold
+  min:  [0.60, 0.38],  // darker, muted
+  '7':  [0.90, 0.50],  // saturated, 7th = contrasting accent
+  m7:   [0.50, 0.40],  // dark and soft
+  maj7: [0.45, 0.66],  // pale, dreamy
+  sus2: [0.30, 0.58],  // washed out, floaty
+  sus4: [0.30, 0.52],
+  note: [0.70, 0.50],  // single notes
+};
+const hsl = (h, s, l) => { // h 0..1 → [r,g,b] 0..1
+  const a = s * Math.min(l, 1 - l);
+  const f = n => { const k = (n + h * 12) % 12; return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)); };
+  return [f(0), f(8), f(4)];
+};
+function chordPalette(notes, quality, brightness = 0) {
+  const [sat, light0] = QUALITY_LOOK[quality] || QUALITY_LOOK.note;
+  const light = Math.min(0.75, light0 + brightness * 0.1);
+  const hue = pc => pc / 12;
+  const root = notes[0];
+  if (notes.length === 1) // single note: its colour plus close neighbours
+    return [hsl(hue(root), sat, light), hsl(hue(root) + 0.04, sat, light * 0.8), hsl(hue(root), sat, light * 1.2), hsl(hue(root) - 0.04, sat, light * 0.8)];
+  const third = notes[1], fifth = notes[2], extra = notes[3] ?? notes[2];
+  return [
+    hsl(hue(root), sat, light),
+    hsl(hue(third), sat, light * 0.85),
+    hsl(hue(root), sat * 0.9, light * 1.15),
+    hsl(hue(notes.length > 3 ? extra : fifth), sat, light * 0.85),
+  ];
+}
+
 const MODES = {
   mandelbrot: {
     name: 'Mandelbrot',
     // What drives what:
     //   zoom speed   ← how fast you play (notes/strums per second, averaged over a few seconds)
-    //   colour       ← chord root or note; minor = cooler, major = warmer; brightness = palette spread
+    //   colour       ← the chord's own notes make the palette (root = half the bands);
+    //                  chord quality sets the mood (major bright, minor dark, maj7 pastel ...)
     //   warp         ← each strum adds a twist + ripple that swells and fades (bigger hit = more)
     //   glow         ← overall playing level (slow)
     init(c) {
@@ -251,7 +288,17 @@ const MODES = {
       const fs = `
         precision highp float;
         uniform vec2 res, center;
-        uniform float scale, rot, hue, spread, glow, cycle, warp, wobble, mood, time;
+        uniform float scale, rot, glow, cycle, warp, wobble, time;
+        uniform vec3 pal0, pal1, pal2, pal3, inside;
+        // 4 colours spread round a loop; x wraps 0..1
+        vec3 palette(float x) {
+          x = fract(x) * 4.;
+          float w0 = max(0., 1. - min(x, 4. - x));
+          float w1 = max(0., 1. - abs(x - 1.));
+          float w2 = max(0., 1. - abs(x - 2.));
+          float w3 = max(0., 1. - abs(x - 3.));
+          return pal0 * w0 + pal1 * w1 + pal2 * w2 + pal3 * w3;
+        }
         uniform int maxIt;
         void main() {
           vec2 uv = (gl_FragCoord.xy - 0.5 * res) / res.y;
@@ -270,14 +317,11 @@ const MODES = {
             z = vec2(z.x * z.x - z.y * z.y, 2. * z.x * z.y) + c;
             if (dot(z, z) > 256.) { n = float(k); break; }
           }
-          if (n < 0.) { gl_FragColor = vec4(0., 0., 0., 1.); return; } // inside the set
+          if (n < 0.) { gl_FragColor = vec4(inside, 1.); return; } // inside the set
           float sm = n - log2(log2(dot(z, z))) + 4.;  // smooth iteration count
-          float t = sm * 0.025 + hue - cycle;
-          // mood: 0 = major (warm offsets), 1 = minor (cool offsets)
-          vec3 off = mix(vec3(0.0, 0.10, 0.20), vec3(0.50, 0.58, 0.70), mood);
-          vec3 col = 0.5 + 0.5 * cos(6.28318 * (t + off * (0.6 + spread)));
+          vec3 col = palette(sm * 0.03 - cycle);
           float edge = pow(clamp(sm / float(maxIt), 0., 1.), 0.5); // brighter near the boundary
-          col *= (0.25 + 0.75 * edge) * glow;
+          col *= (0.5 + 0.5 * edge) * glow;
           gl_FragColor = vec4(col, 1.);
         }`;
       const sh = (type, src) => {
@@ -293,14 +337,15 @@ const MODES = {
       const loc = gl.getAttribLocation(pr, 'p');
       gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
       this.u = {};
-      for (const n of ['res','center','scale','rot','hue','spread','glow','cycle','warp','wobble','mood','time','maxIt'])
+      for (const n of ['res','center','scale','rot','glow','cycle','warp','wobble','time','maxIt','pal0','pal1','pal2','pal3','inside'])
         this.u[n] = gl.getUniformLocation(pr, n);
       // zoom target: seahorse valley. float32 runs out of detail around scale 1e-5,
       // so the zoom goes in and back out again.
       this.center = [-0.743643887037151, 0.131825904205330];
       this.phase = 0; this.rot = 0; this.cycle = 0; this.time = 0;
-      this.hx = 1; this.hy = 0;           // hue as a point on the colour wheel (eases the short way round)
-      this.pace = 0; this.level = 0; this.spread = 0; this.mood = 0; this.warp = 0; this.wobble = 0;
+      this.pace = 0; this.level = 0; this.warp = 0; this.wobble = 0;
+      this.pal = chordPalette([4, 7, 11], 'min', 0).map(c => [...c]); // start on Em
+      this.inside = [0, 0, 0];
     },
     draw(dt, f) {
       const gl = this.gl, c = gl.canvas;
@@ -320,15 +365,15 @@ const MODES = {
       this.rot += dt * (0.01 + this.pace * 0.05);
       this.cycle += dt * (0.02 + this.level * 0.08);
 
-      // colour: chord root if there's a chord, else the single note
-      const root = f.chord ? NOTE_NAMES.indexOf(f.chord.match(/^[A-G]#?/)[0]) : f.hasPitch ? f.pitchClass : -1;
-      if (root >= 0) {
-        const a = root / 12 * Math.PI * 2, e = 1 - Math.exp(-dt / k(1.5));
-        this.hx += (Math.cos(a) - this.hx) * e; this.hy += (Math.sin(a) - this.hy) * e;
+      // colour: palette from the chord (or the single note), crossfading to it
+      let target = null;
+      if (f.chordRoot >= 0) target = chordPalette(f.chordNotes, f.chordQuality, f.brightness);
+      else if (f.hasPitch) target = chordPalette([f.pitchClass], 'note', f.brightness);
+      if (target) {
+        const e = 1 - Math.exp(-dt / (0.15 + 0.6 * S));
+        for (let i = 0; i < 4; i++) for (let j = 0; j < 3; j++) this.pal[i][j] += (target[i][j] - this.pal[i][j]) * e;
       }
-      const hue = Math.atan2(this.hy, this.hx) / (Math.PI * 2);
-      if (f.chord) this.mood = follow(this.mood, /^[A-G]#?m(?!aj)/.test(f.chord) ? 1 : 0, k(2), k(2), dt);
-      this.spread = follow(this.spread, f.brightness, k(1), k(1), dt);
+      for (let j = 0; j < 3; j++) this.inside[j] = this.pal[0][j] * 0.12; // deep tint of the root
 
       // warp: each strum adds to it (stronger hit = more), then it fades out
       if (f.onset) this.warpTarget = Math.min(1.5, (this.warpTarget || 0) + 0.25 + f.attackStrength * 0.5);
@@ -341,11 +386,13 @@ const MODES = {
       gl.uniform2f(u.res, c.width, c.height);
       gl.uniform2f(u.center, this.center[0], this.center[1]);
       gl.uniform1f(u.scale, scale); gl.uniform1f(u.rot, this.rot);
-      gl.uniform1f(u.hue, hue); gl.uniform1f(u.spread, this.spread);
-      gl.uniform1f(u.glow, 0.55 + 0.6 * this.level);
+      gl.uniform3fv(u.pal0, this.pal[0]); gl.uniform3fv(u.pal1, this.pal[1]);
+      gl.uniform3fv(u.pal2, this.pal[2]); gl.uniform3fv(u.pal3, this.pal[3]);
+      gl.uniform3fv(u.inside, this.inside);
+      gl.uniform1f(u.glow, 0.8 + 0.4 * this.level);
       gl.uniform1f(u.cycle, this.cycle);
       gl.uniform1f(u.warp, this.warp); gl.uniform1f(u.wobble, this.wobble);
-      gl.uniform1f(u.mood, this.mood); gl.uniform1f(u.time, this.time);
+      gl.uniform1f(u.time, this.time);
       gl.uniform1i(u.maxIt, maxIt);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
@@ -368,6 +415,9 @@ const MODES = {
     },
   },
 };
+
+// handy in the browser console for poking at modes
+window.visualizer = { MODES, settings, chordPalette };
 
 let current = null;
 function setMode(key) {

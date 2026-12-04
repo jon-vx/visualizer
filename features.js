@@ -73,6 +73,9 @@ export function initialFeatures() {
     chroma: new Float32Array(12), // 0..1 per note name C..B: which notes are ringing
     notesCount: 0,      //       how many different note names are ringing
     chord: '',          //       e.g. 'G', 'Am', 'E7' ('' = no clear chord)
+    chordRoot: -1,      // 0..11 root of the chord (C = 0), -1 = none
+    chordQuality: '',   //       'maj' 'min' '7' 'm7' 'maj7' 'sus2' 'sus4' ('' = none)
+    chordNotes: [],     //       note numbers 0..11 in the chord, root first
     chordConfidence: 0, // 0..1
   };
 }
@@ -344,7 +347,7 @@ export class Features {
     f.notesCount = count;
 
     // best matching chord shape (cosine similarity)
-    let best = 0, name = '';
+    let best = 0, name = '', bestRoot = -1, bestCh = null;
     if (norm > 0 && count >= 2 && !(f.hasPitch && f.clarity > 0.92)) {
       norm = Math.sqrt(norm);
       for (let root = 0; root < 12; root++) {
@@ -353,15 +356,20 @@ export class Features {
           for (const iv of ch.notes) s += f.chroma[(root + iv) % 12];
           // overtones make extra notes appear, so 4-note chords must clearly beat the triad
           const score = (s / (Math.sqrt(ch.notes.length) * norm)) * (ch.notes.length > 3 ? 0.94 : 1);
-          if (score > best) { best = score; name = NOTE_NAMES[root] + ch.suffix; }
+          if (score > best) { best = score; name = NOTE_NAMES[root] + ch.suffix; bestRoot = root; bestCh = ch; }
         }
       }
     }
     // a chord name has to win twice in a row (~0.1 s) before it's shown
     const stable = name === this.chordCandidate;
     this.chordCandidate = best > 0.75 ? name : '';
-    if (best > 0.75 && stable) { f.chord = name; f.chordConfidence = best; }
-    else if (best <= 0.75) { f.chordConfidence = follow(f.chordConfidence, 0, 0.1, 0.3, dt); if (f.chordConfidence < 0.3) f.chord = ''; }
+    if (best > 0.75 && stable) {
+      f.chord = name; f.chordConfidence = best;
+      f.chordRoot = bestRoot;
+      f.chordQuality = bestCh.suffix === '' ? 'maj' : bestCh.suffix === 'm' ? 'min' : bestCh.suffix;
+      f.chordNotes = bestCh.notes.map(iv => (bestRoot + iv) % 12);
+    }
+    else if (best <= 0.75) { f.chordConfidence = follow(f.chordConfidence, 0, 0.1, 0.3, dt); if (f.chordConfidence < 0.3) { f.chord = ''; f.chordRoot = -1; f.chordQuality = ''; f.chordNotes = []; } }
   }
 }
 
@@ -372,5 +380,5 @@ export const FEATURE_GROUPS = [
   ['Speed', [['speed', 'bar'], ['notesPerSec', 'num'], ['tempo', 'bpm'], ['regularity', 'bar']]],
   ['Pitch', [['note', 'text'], ['pitch', 'bar'], ['pitchHz', 'hz'], ['cents', 'cents'], ['clarity', 'bar'], ['vibrato', 'bar']]],
   ['Timbre', [['brightness', 'bar'], ['warmth', 'bar'], ['noisiness', 'bar'], ['low', 'bar'], ['mid', 'bar'], ['high', 'bar']]],
-  ['Harmony', [['chord', 'text'], ['chordConfidence', 'bar'], ['notesCount', 'int'], ['chroma', 'chroma']]],
+  ['Harmony', [['chord', 'text'], ['chordQuality', 'text'], ['chordConfidence', 'bar'], ['notesCount', 'int'], ['chroma', 'chroma']]],
 ];
