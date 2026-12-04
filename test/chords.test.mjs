@@ -58,7 +58,7 @@ const close = (a, b) => a && b && root(a) === root(b) && isMinor(a) === isMinor(
 
 export function evaluate(samples, sr, segs, labels, opts) {
   const segOf = t => segs.findIndex(([a, b]) => t >= a + 0.25 && t <= b);
-  const hits = segs.map(() => ({ frames: 0, exact: 0, close: 0, said: {}, firstClose: null })); // frames with no chord count as misses
+  const hits = segs.map(() => ({ frames: 0, exact: 0, close: 0, said: {}, firstClose: null, flips: 0, famFlips: 0, last: '' })); // frames with no chord count as misses
   run(Features, samples, (f, t) => {
     // how long after a chord starts until it's named right (root + major/minor)
     // (timed from the first attack in the segment)
@@ -71,6 +71,9 @@ export function evaluate(samples, sr, segs, labels, opts) {
     const k = segOf(t);
     if (k < 0 || k >= labels.length) return;
     const h = hits[k], said = f.chord || '(none)';
+    if (f.chord && h.last && f.chord !== h.last) h.flips++; // chord name changed while holding one chord
+    if (f.chord && h.last && !close(f.chord, h.last)) h.famFlips++; // ...and its root or major/minor changed
+    if (f.chord) h.last = f.chord;
     h.frames++; h.said[said] = (h.said[said] || 0) + 1;
     if (f.chord === labels[k]) h.exact++;
     if (close(f.chord, labels[k])) h.close++;
@@ -87,14 +90,16 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const segs = segments(samples, sr);
   console.log(`${file.split('/').pop()}: ${(samples.length / sr).toFixed(1)} s, ${segs.length} segments (expected ${order.length})`);
   const hits = evaluate(samples, sr, segs, order);
-  let E = 0, C = 0, N = 0; const lat = [];
+  let E = 0, C = 0, N = 0, F = 0, FF = 0; const lat = [];
   hits.slice(0, order.length).forEach((h, k) => {
     const top = Object.entries(h.said).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([c, n]) => `${c} ${Math.round(100 * n / h.frames)}%`).join(', ');
     console.log(`${(order[k] || '?').padEnd(6)} ${segs[k][0].toFixed(1).padStart(5)}s  exact ${String(Math.round(100 * h.exact / (h.frames || 1))).padStart(3)}%  close ${String(Math.round(100 * h.close / (h.frames || 1))).padStart(3)}%   heard: ${top || '-'}`);
     E += h.exact; C += h.close; N += h.frames;
     if (h.firstClose !== null) lat.push(h.firstClose);
+    F += h.flips; FF += h.famFlips;
   });
   lat.sort((a, b) => a - b);
   console.log(`time to name a new chord: median ${(lat[lat.length >> 1] * 1000).toFixed(0)} ms, slowest ${(lat[lat.length - 1] * 1000).toFixed(0)} ms`);
+  console.log(`flicker while holding a chord: ${(F / order.length).toFixed(1)} name changes per chord, ${(FF / order.length).toFixed(1)} root or major/minor changes per chord`);
   console.log(`overall: exact ${Math.round(100 * E / N)}%, close (right root + major/minor) ${Math.round(100 * C / N)}%`);
 }

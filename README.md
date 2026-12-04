@@ -26,10 +26,11 @@ Open http://localhost:8000, click **☰** (top right), pick your input, press **
 
 - **Mandelbrot**: zooms into the Mandelbrot set
   - play faster = zoom speeds up, slow down = it eases back (no jumps per strum)
-  - the chord's notes make the colours (each note name has its own colour, root on half the bands)
-  - chord type sets the mood: major bright, minor darker, maj7 pale, sus washed out, 7th adds a contrasting accent
+  - each note name has its own colour; the chord's root, third and fifth make the palette
+  - minor = darker and muted, major = bright; extensions (7, maj7, sus) only nudge it,
+    so colours stay steady while you hold a chord and change clearly when you switch
   - each strum = a soft twist/ripple that fades; harder hit = more warp
-  - vibrato = wobble, brighter tone = lighter colours, playing harder = more glow
+  - vibrato = wobble, playing harder = more glow
 - **Test ring**: a circle that grows with volume. Quick check that sound is getting in.
 
 ## What the code measures
@@ -48,7 +49,7 @@ Full descriptions are at the top of `features.js`.
 
 Good to know:
 - Pitch works on single notes. On chords `hasPitch` is false; use `chord` / `chroma` instead.
-- Chords: about 87% right root + major/minor on a real acoustic recording (72% exact name),
+- Chords: about 89% right root + major/minor on a real acoustic recording (80% exact name),
   named about 0.25 s after you strum.
   Same-note chords get mixed up (Em7 vs G, Em vs Em7). The bass note is used to tell them apart.
 - Chord settings live in `feat.chordOpts` (tuned on a real recording, see Test).

@@ -238,40 +238,46 @@ function fit(c, maxDpr = 2) {
 
 /* ---------- chord colours ----------
    Every note name has its own colour (C red → round the colour wheel → B).
-   A chord's palette = its notes' colours, root on half the bands.
-   The chord's quality sets saturation + lightness (its mood). */
-const QUALITY_LOOK = {
-  //        saturation, lightness
-  maj:  [0.85, 0.55],  // bright, bold
-  min:  [0.60, 0.38],  // darker, muted
-  '7':  [0.90, 0.50],  // saturated, 7th = contrasting accent
-  m7:   [0.50, 0.40],  // dark and soft
-  maj7: [0.45, 0.66],  // pale, dreamy
-  sus2: [0.30, 0.58],  // washed out, floaty
-  sus4: [0.30, 0.52],
-  '5':  [0.75, 0.45],  // power chord: bold, plain
-  dim:  [0.40, 0.30],  // dark, uneasy
-  note: [0.70, 0.50],  // single notes
+   A chord's palette comes from its root and whether it's major or minor:
+   root on half the bands, plus its third and fifth. Root or major/minor changes
+   = a clearly different palette. Extensions (7, maj7, sus...) only nudge it, so
+   the colour stays steady while you hold a chord even if the name wobbles. */
+const MINOR = new Set(['min', 'm7', 'dim']);
+const QUALITY_NUDGE = {
+  //        saturation, lightness, accent (0..1: how much the extra note tints one band)
+  '7':  [+0.05, -0.02, 0.35],
+  m7:   [-0.05, +0.00, 0.35],
+  maj7: [-0.12, +0.06, 0.35],
+  sus2: [-0.15, +0.03, 0.25],
+  sus4: [-0.15, +0.00, 0.25],
+  '5':  [-0.05, -0.03, 0],
+  dim:  [-0.10, -0.06, 0.25],
 };
 const hsl = (h, s, l) => { // h 0..1 → [r,g,b] 0..1
+  h = ((h % 1) + 1) % 1;
   const a = s * Math.min(l, 1 - l);
   const f = n => { const k = (n + h * 12) % 12; return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)); };
   return [f(0), f(8), f(4)];
 };
-function chordPalette(notes, quality, brightness = 0) {
-  const [sat, light0] = QUALITY_LOOK[quality] || QUALITY_LOOK.note;
-  const light = Math.min(0.75, light0 + brightness * 0.1);
-  const hue = pc => pc / 12;
-  const root = notes[0];
-  if (notes.length === 1) // single note: its colour plus close neighbours
-    return [hsl(hue(root), sat, light), hsl(hue(root) + 0.04, sat, light * 0.8), hsl(hue(root), sat, light * 1.2), hsl(hue(root) - 0.04, sat, light * 0.8)];
-  const third = notes[1], fifth = notes[2], extra = notes[3] ?? notes[2];
-  return [
+const mixRgb = (a, b, t) => a.map((x, i) => x + (b[i] - x) * t);
+function chordPalette(notes, quality) {
+  const root = notes[0], hue = pc => pc / 12;
+  if (quality === 'note') // single note: its colour plus close neighbours
+    return [hsl(hue(root), 0.7, 0.5), hsl(hue(root) + 0.04, 0.7, 0.4), hsl(hue(root), 0.7, 0.6), hsl(hue(root) - 0.04, 0.7, 0.4)];
+  const minor = MINOR.has(quality);
+  const [ds, dl, accent] = QUALITY_NUDGE[quality] || [0, 0, 0];
+  const sat = (minor ? 0.62 : 0.85) + ds, light = (minor ? 0.38 : 0.55) + dl;
+  const third = (root + (minor ? 3 : 4)) % 12, fifth = (root + 7) % 12;
+  const pal = [
     hsl(hue(root), sat, light),
     hsl(hue(third), sat, light * 0.85),
     hsl(hue(root), sat * 0.9, light * 1.15),
-    hsl(hue(notes.length > 3 ? extra : fifth), sat, light * 0.85),
+    hsl(hue(fifth), sat, light * 0.85),
   ];
+  // the chord's extra note (7th, sus note...) tints one band a little
+  const extra = notes.find(n => n !== root && n !== third && n !== fifth);
+  if (extra !== undefined && accent) pal[3] = mixRgb(pal[3], hsl(hue(extra), sat, light), accent);
+  return pal;
 }
 
 const MODES = {
@@ -346,7 +352,8 @@ const MODES = {
       this.center = [-0.743643887037151, 0.131825904205330];
       this.phase = 0; this.rot = 0; this.cycle = 0; this.time = 0;
       this.pace = 0; this.level = 0; this.warp = 0; this.wobble = 0;
-      this.pal = chordPalette([4, 7, 11], 'min', 0).map(c => [...c]); // start on Em
+      this.pal = chordPalette([4, 7, 11], 'min').map(c => [...c]); // start on Em
+      this.lastChordT = -10;
       this.inside = [0, 0, 0];
     },
     draw(dt, f) {
@@ -365,12 +372,14 @@ const MODES = {
       const ease = tri * tri * (3 - 2 * tri);
       const scale = Math.exp(Math.log(3) + (Math.log(2e-5) - Math.log(3)) * ease);
       this.rot += dt * (0.01 + this.pace * 0.05);
-      this.cycle += dt * (0.02 + this.level * 0.08);
+      this.cycle += dt * (0.004 + this.level * 0.015); // slow drift, so colours hold steady on a chord
 
       // colour: palette from the chord (or the single note), crossfading to it
+      // chord palette; single-note palette only once there's been no chord for a moment
+      // (so a chord doesn't flash to a note colour when one string rings out)
       let target = null;
-      if (f.chordRoot >= 0) target = chordPalette(f.chordNotes, f.chordQuality, f.brightness);
-      else if (f.hasPitch) target = chordPalette([f.pitchClass], 'note', f.brightness);
+      if (f.chordRoot >= 0) { target = chordPalette(f.chordNotes, f.chordQuality); this.lastChordT = this.time; }
+      else if (f.hasPitch && this.time - this.lastChordT > 0.6) target = chordPalette([f.pitchClass], 'note');
       if (target) {
         // colours follow chord changes quickly (~0.15 s); motion keeps the slower smoothing
         const e = 1 - Math.exp(-dt / (0.05 + 0.15 * S));
