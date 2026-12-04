@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Guitar Visualizer</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: #ddd;
+    font: 13px/1.5 system-ui, sans-serif; }
+  #viz { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+
+  #toggle { position: fixed; top: 16px; right: 16px; z-index: 3;
+    width: 40px; height: 40px; border-radius: 50%; border: 1px solid rgba(255,255,255,.25);
+    background: rgba(20,20,20,.6); color: #eee; font-size: 18px; cursor: pointer;
+    backdrop-filter: blur(6px); }
+  #toggle:hover { border-color: rgba(255,255,255,.6); }
+
+  #panel { position: fixed; top: 68px; right: 16px; z-index: 2; width: min(360px, calc(100vw - 32px));
+    max-height: calc(100vh - 84px); overflow: auto;
+    background: rgba(18,18,18,.88); border: 1px solid rgba(255,255,255,.15); border-radius: 10px;
+    padding: 14px; backdrop-filter: blur(10px); }
+  #panel[hidden] { display: none; }
+  h2 { font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase;
+    color: #888; margin: 14px 0 6px; }
+  h2:first-child { margin-top: 0; }
+  select, button.b { font: inherit; color: #eee; background: #2a2a2a; border: 1px solid #444;
+    border-radius: 6px; padding: 6px 10px; }
+  select { width: 100%; margin-bottom: 8px; }
+  .btns { display: flex; gap: 8px; }
+  button.b { flex: 1; cursor: pointer; }
+  button.b:hover { background: #353535; }
+  #msg { color: #999; margin: 8px 0 0; }
+  #msg.err { color: #e88; }
+  .rows { display: grid; grid-template-columns: max-content 1fr; gap: 2px 14px; }
+  .k { color: #888; }
+  .v { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .meter { position: relative; height: 8px; background: #2a2a2a; border-radius: 4px; overflow: hidden; margin: 4px 0 8px; }
+  .meter .bar { position: absolute; inset: 0 auto 0 0; width: 0; background: #6c6; }
+  .meter .peak { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; left: 0; }
+  #clip { color: #555; font-weight: 600; }
+  #clip.on { color: #f55; }
+</style>
+</head>
+<body>
+<canvas id="viz"></canvas>
+
+<button id="toggle" title="audio settings (Esc)">&#9776;</button>
+
+<div id="panel">
+  <h2>Input</h2>
+  <select id="devices"><option value="">press start to list inputs</option></select>
+  <div class="btns">
+    <button class="b" id="start">start</button>
+    <button class="b" id="stop">stop</button>
+  </div>
+  <p id="msg"></p>
+
+  <h2>Device</h2>
+  <div class="rows">
+    <div class="k">name</div><div class="v" id="dev">-</div>
+    <div class="k">sample rate</div><div class="v" id="sr">-</div>
+    <div class="k">channels</div><div class="v" id="ch">-</div>
+    <div class="k">processing</div><div class="v" id="proc">-</div>
+    <div class="k">status</div><div class="v" id="status">idle</div>
+  </div>
+
+  <h2>Sound <span id="clip">CLIP</span></h2>
+  <div class="meter"><div class="bar" id="bar"></div><div class="peak" id="peakMark"></div></div>
+  <div class="rows">
+    <div class="k">rms</div><div class="v" id="rms">-</div>
+    <div class="k">peak</div><div class="v" id="peak">-</div>
+    <div class="k">pitch</div><div class="v" id="hz">-</div>
+    <div class="k">note</div><div class="v" id="note">-</div>
+    <div class="k">brightness</div><div class="v" id="cent">-</div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let ctx, stream, analyser, raf, timeBuf, freqBuf;
+let peakHold = 0, clipUntil = 0;
+// shared audio features, read by the visualization
+const audio = { level: 0, bright: 0, pitch: 0 };
+
+/* ---------- overlay ---------- */
+const panel = $('panel');
+$('toggle').onclick = () => { panel.hidden = !panel.hidden; };
+addEventListener('keydown', e => { if (e.key === 'Escape') panel.hidden = !panel.hidden; });
+
+/* ---------- input ---------- */
+async function listDevices(selectId) {
+  const inputs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+  const sel = $('devices');
+  sel.innerHTML = '';
+  for (const d of inputs) {
+    const o = document.createElement('option');
+    o.value = d.deviceId;
+    o.textContent = d.label || '(unnamed input)';
+    sel.appendChild(o);
+  }
+  const thr = inputs.find(d => /thr|yamaha/i.test(d.label));
+  if (selectId && inputs.some(d => d.deviceId === selectId)) sel.value = selectId;
+  else if (thr) sel.value = thr.deviceId;
+  setMsg(thr ? '' : 'THR30II not in the list. check USB + amp power.', !thr);
+  return inputs;
+}
+function setMsg(t, err) { $('msg').textContent = t; $('msg').className = err ? 'err' : ''; }
+
+async function start() {
+  stop();
+  try {
+    const base = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    const deviceId = $('devices').value;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: deviceId ? { ...base, deviceId: { exact: deviceId } } : base });
+    } catch (e) {
+      if (e.name !== 'OverconstrainedError') throw e;
+      stream = await navigator.mediaDevices.getUserMedia({ audio: base });
+    }
+    let track = stream.getAudioTracks()[0];
+    const inputs = await listDevices(track.getSettings().deviceId);
+    const thr = inputs.find(d => /thr|yamaha/i.test(d.label));
+    if (!deviceId && thr && thr.deviceId !== track.getSettings().deviceId) {
+      stream.getTracks().forEach(t => t.stop());
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { ...base, deviceId: { exact: thr.deviceId } } });
+      track = stream.getAudioTracks()[0];
+      $('devices').value = thr.deviceId;
+    }
+
+    ctx = new AudioContext({ latencyHint: 'interactive' });
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 4096;
+    analyser.smoothingTimeConstant = 0.6;
+    ctx.createMediaStreamSource(stream).connect(analyser); // not routed to speakers
+    timeBuf = new Float32Array(analyser.fftSize);
+    freqBuf = new Float32Array(analyser.frequencyBinCount);
+
+    const s = track.getSettings();
+    $('dev').textContent = track.label;
+    $('sr').textContent = ctx.sampleRate + ' Hz';
+    $('ch').textContent = s.channelCount ?? '?';
+    $('proc').textContent = (s.echoCancellation || s.noiseSuppression || s.autoGainControl) ? 'ON (bad)' : 'off';
+    $('status').textContent = 'listening';
+    analyse();
+  } catch (e) {
+    $('status').textContent = 'error';
+    setMsg(e.name + ': ' + e.message, true);
+  }
+}
+
+function stop() {
+  cancelAnimationFrame(raf);
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (ctx) ctx.close();
+  stream = ctx = analyser = null;
+  audio.level = audio.bright = audio.pitch = 0;
+  $('status').textContent = 'idle';
+}
+
+/* ---------- analysis ---------- */
+const NOTES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+function noteName(f) {
+  const x = 12 * Math.log2(f / 440) + 69, n = Math.round(x);
+  return { name: NOTES[n % 12] + (Math.floor(n / 12) - 1), cents: Math.round(100 * (x - n)) };
+}
+function detectPitch(buf, sr) {
+  const N = buf.length;
+  let e = 0; for (let i = 0; i < N; i++) e += buf[i] * buf[i];
+  if (Math.sqrt(e / N) < 0.01) return 0;
+  const minLag = Math.floor(sr / 1200), maxLag = Math.floor(sr / 70);
+  const corr = new Float32Array(maxLag + 2);
+  for (let lag = 0; lag <= maxLag + 1; lag = lag ? lag + 1 : minLag) {
+    let s = 0; for (let i = 0; i < N - lag; i++) s += buf[i] * buf[i + lag];
+    corr[lag] = s;
+  }
+  let best = -1, bestLag = 0;
+  for (let lag = minLag + 1; lag <= maxLag; lag++)
+    if (corr[lag] > corr[lag - 1] && corr[lag] >= corr[lag + 1] && corr[lag] > best) { best = corr[lag]; bestLag = lag; }
+  if (!bestLag || best < corr[0] * 0.3) return 0;
+  const a = corr[bestLag - 1], b = corr[bestLag], c = corr[bestLag + 1];
+  return sr / (bestLag + ((a - c) / (2 * (a - 2 * b + c)) || 0));
+}
+const db = x => x > 0 ? 20 * Math.log10(x) : -Infinity;
+let frame = 0;
+
+function analyse() {
+  raf = requestAnimationFrame(analyse);
+  analyser.getFloatTimeDomainData(timeBuf);
+  analyser.getFloatFrequencyData(freqBuf);
+
+  let sum = 0, pk = 0;
+  for (const v of timeBuf) { sum += v * v; const a = Math.abs(v); if (a > pk) pk = a; }
+  const rms = Math.sqrt(sum / timeBuf.length);
+  const now = performance.now();
+  if (pk >= 0.99) clipUntil = now + 1000;
+  peakHold = Math.max(pk, peakHold * 0.97);
+
+  let num = 0, den = 0;
+  const binHz = ctx.sampleRate / analyser.fftSize;
+  for (let i = 1; i < freqBuf.length; i++) { const m = 10 ** (freqBuf[i] / 20); num += m * i * binHz; den += m; }
+  const centroid = den ? num / den : 0;
+
+  audio.level += (Math.min(1, rms * 6) - audio.level) * 0.25;
+  audio.bright += (Math.min(1, Math.max(0, Math.log2(Math.max(centroid, 100) / 100) / 6)) - audio.bright) * 0.1;
+
+  if (++frame % 4 === 0) audio.pitch = detectPitch(timeBuf, ctx.sampleRate);
+
+  // panel readouts: only when visible
+  if (!panel.hidden) {
+    const pct = v => Math.max(0, Math.min(100, (db(v) + 60) / 60 * 100));
+    $('bar').style.width = pct(rms) + '%';
+    $('bar').style.background = rms > 0.5 ? '#e55' : rms > 0.2 ? '#dc5' : '#6c6';
+    $('peakMark').style.left = pct(peakHold) + '%';
+    $('clip').className = now < clipUntil ? 'on' : '';
+    $('rms').textContent = isFinite(db(rms)) ? db(rms).toFixed(1) + ' dBFS' : 'silence';
+    $('peak').textContent = isFinite(db(pk)) ? db(pk).toFixed(1) + ' dBFS' : 'silence';
+    $('cent').textContent = centroid ? Math.round(centroid) + ' Hz' : '-';
+    if (frame % 4 === 0) {
+      if (audio.pitch) {
+        const n = noteName(audio.pitch);
+        $('hz').textContent = audio.pitch.toFixed(1) + ' Hz';
+        $('note').textContent = `${n.name} ${n.cents >= 0 ? '+' : ''}${n.cents}¢`;
+      } else { $('hz').textContent = '-'; $('note').textContent = '-'; }
+    }
+  }
+}
+
+/* ---------- visualization (placeholder) ---------- */
+const viz = $('viz'), g = viz.getContext('2d');
+function resize() { const d = devicePixelRatio || 1; viz.width = innerWidth * d; viz.height = innerHeight * d; }
+addEventListener('resize', resize); resize();
+
+function draw() {
+  requestAnimationFrame(draw);
+  const w = viz.width, h = viz.height;
+  g.fillStyle = 'rgba(0,0,0,0.2)'; g.fillRect(0, 0, w, h);
+  const r = Math.min(w, h) * (0.05 + audio.level * 0.4);
+  const hue = 220 - audio.bright * 180; // dark tone = blue, bright tone = orange
+  g.strokeStyle = `hsl(${hue} 70% ${45 + audio.level * 25}%)`;
+  g.lineWidth = (1 + audio.level * 6) * (devicePixelRatio || 1);
+  g.beginPath(); g.arc(w / 2, h / 2, r, 0, Math.PI * 2); g.stroke();
+}
+draw();
+
+$('start').onclick = start;
+$('stop').onclick = stop;
+$('devices').onchange = () => { if (stream) start(); };
+navigator.mediaDevices.addEventListener('devicechange', () => listDevices($('devices').value));
+if (!window.isSecureContext) setMsg('needs localhost or https for mic access', true);
+</script>
+</body>
+</html>
