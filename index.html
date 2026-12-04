@@ -8,7 +8,8 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: #ddd;
     font: 13px/1.5 system-ui, sans-serif; }
-  #viz { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  canvas.viz { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  canvas.viz[hidden] { display: none; }
 
   #toggle { position: fixed; top: 16px; right: 16px; z-index: 3;
     width: 40px; height: 40px; border-radius: 50%; border: 1px solid rgba(255,255,255,.25);
@@ -43,11 +44,13 @@
 </style>
 </head>
 <body>
-<canvas id="viz"></canvas>
 
 <button id="toggle" title="audio settings (Esc)">&#9776;</button>
 
 <div id="panel">
+  <h2>Mode</h2>
+  <select id="mode"></select>
+
   <h2>Input</h2>
   <select id="devices"><option value="">press start to list inputs</option></select>
   <div class="btns">
@@ -74,14 +77,25 @@
     <div class="k">note</div><div class="v" id="note">-</div>
     <div class="k">brightness</div><div class="v" id="cent">-</div>
   </div>
+
+  <h2>Latency</h2>
+  <div class="rows">
+    <div class="k">input buffer</div><div class="v" id="latIn">-</div>
+    <div class="k">audio context</div><div class="v" id="latCtx">-</div>
+    <div class="k">analysis window</div><div class="v" id="latWin">-</div>
+    <div class="k">frame</div><div class="v" id="latFrame">-</div>
+  </div>
 </div>
 
 <script>
 const $ = id => document.getElementById(id);
 let ctx, stream, analyser, raf, timeBuf, freqBuf;
 let peakHold = 0, clipUntil = 0;
-// shared audio features, read by the visualization
-const audio = { level: 0, bright: 0, pitch: 0 };
+// shared audio features, read by the visualizations
+// level 0..1 (smoothed loudness), bright 0..1 (tone brightness), pitch Hz (0 = none),
+// kick 0..1 (jumps to 1 on a strum/pluck attack, then decays)
+const audio = { level: 0, bright: 0, pitch: 0, kick: 0 };
+let slowRms = 0, lastOnset = 0;
 
 /* ---------- overlay ---------- */
 const panel = $('panel');
@@ -110,7 +124,7 @@ function setMsg(t, err) { $('msg').textContent = t; $('msg').className = err ? '
 async function start() {
   stop();
   try {
-    const base = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    const base = { echoCancellation: false, noiseSuppression: false, autoGainControl: false, latency: { ideal: 0 } };
     const deviceId = $('devices').value;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: deviceId ? { ...base, deviceId: { exact: deviceId } } : base });
@@ -130,8 +144,10 @@ async function start() {
 
     ctx = new AudioContext({ latencyHint: 'interactive' });
     analyser = ctx.createAnalyser();
-    analyser.fftSize = 4096;
-    analyser.smoothingTimeConstant = 0.6;
+    // 2048 samples = ~43 ms: just enough for pitch down to low E (82 Hz).
+    // level + attacks use only the newest LEVEL_WIN samples, so they react in ~5 ms.
+    analyser.fftSize = 2048;
+    analyser.smoothingTimeConstant = 0; // no built-in spectrum smoothing (it lags)
     ctx.createMediaStreamSource(stream).connect(analyser); // not routed to speakers
     timeBuf = new Float32Array(analyser.fftSize);
     freqBuf = new Float32Array(analyser.frequencyBinCount);
@@ -142,6 +158,10 @@ async function start() {
     $('ch').textContent = s.channelCount ?? '?';
     $('proc').textContent = (s.echoCancellation || s.noiseSuppression || s.autoGainControl) ? 'ON (bad)' : 'off';
     $('status').textContent = 'listening';
+    const ms = x => (x * 1000).toFixed(1) + ' ms';
+    $('latIn').textContent = s.latency != null ? ms(s.latency) : 'n/a';
+    $('latCtx').textContent = ctx.baseLatency != null ? ms(ctx.baseLatency) : 'n/a';
+    $('latWin').textContent = `${ms(LEVEL_WIN / ctx.sampleRate)} level · ${ms(analyser.fftSize / ctx.sampleRate)} pitch`;
     analyse();
   } catch (e) {
     $('status').textContent = 'error';
@@ -154,7 +174,7 @@ function stop() {
   if (stream) stream.getTracks().forEach(t => t.stop());
   if (ctx) ctx.close();
   stream = ctx = analyser = null;
-  audio.level = audio.bright = audio.pitch = 0;
+  audio.level = audio.bright = audio.pitch = audio.kick = 0;
   $('status').textContent = 'idle';
 }
 
@@ -182,16 +202,20 @@ function detectPitch(buf, sr) {
   return sr / (bestLag + ((a - c) / (2 * (a - 2 * b + c)) || 0));
 }
 const db = x => x > 0 ? 20 * Math.log10(x) : -Infinity;
-let frame = 0;
+const LEVEL_WIN = 256; // ~5 ms at 48 kHz
+let frame = 0, frameMs = 16.7, lastFrame = performance.now();
 
 function analyse() {
   raf = requestAnimationFrame(analyse);
   analyser.getFloatTimeDomainData(timeBuf);
   analyser.getFloatFrequencyData(freqBuf);
 
+  // level from the newest samples only (end of the buffer)
   let sum = 0, pk = 0;
-  for (const v of timeBuf) { sum += v * v; const a = Math.abs(v); if (a > pk) pk = a; }
-  const rms = Math.sqrt(sum / timeBuf.length);
+  for (let i = timeBuf.length - LEVEL_WIN; i < timeBuf.length; i++) {
+    const v = timeBuf[i]; sum += v * v; const a = Math.abs(v); if (a > pk) pk = a;
+  }
+  const rms = Math.sqrt(sum / LEVEL_WIN);
   const now = performance.now();
   if (pk >= 0.99) clipUntil = now + 1000;
   peakHold = Math.max(pk, peakHold * 0.97);
@@ -201,10 +225,21 @@ function analyse() {
   for (let i = 1; i < freqBuf.length; i++) { const m = 10 ** (freqBuf[i] / 20); num += m * i * binHz; den += m; }
   const centroid = den ? num / den : 0;
 
-  audio.level += (Math.min(1, rms * 6) - audio.level) * 0.25;
-  audio.bright += (Math.min(1, Math.max(0, Math.log2(Math.max(centroid, 100) / 100) / 6)) - audio.bright) * 0.1;
+  // envelopes: jump up instantly, fall back smoothly (no lag on attacks)
+  const lvl = Math.min(1, rms * 6);
+  audio.level = lvl > audio.level ? lvl : audio.level + (lvl - audio.level) * 0.12;
+  const br = Math.min(1, Math.max(0, Math.log2(Math.max(centroid, 100) / 100) / 6));
+  audio.bright += (br - audio.bright) * (rms > 0.01 ? 0.35 : 0.05);
 
-  if (++frame % 4 === 0) audio.pitch = detectPitch(timeBuf, ctx.sampleRate);
+  // onset: loudness jumps well above its recent average
+  audio.kick *= 0.88;
+  if (rms > 0.02 && rms > slowRms * 1.8 && now - lastOnset > 80) { audio.kick = 1; lastOnset = now; }
+  slowRms += (rms - slowRms) * 0.05;
+
+  if (++frame % 2 === 0) audio.pitch = detectPitch(timeBuf, ctx.sampleRate);
+
+  // frame timing
+  frameMs += ((now - lastFrame) - frameMs) * 0.05; lastFrame = now;
 
   // panel readouts: only when visible
   if (!panel.hidden) {
@@ -216,7 +251,8 @@ function analyse() {
     $('rms').textContent = isFinite(db(rms)) ? db(rms).toFixed(1) + ' dBFS' : 'silence';
     $('peak').textContent = isFinite(db(pk)) ? db(pk).toFixed(1) + ' dBFS' : 'silence';
     $('cent').textContent = centroid ? Math.round(centroid) + ' Hz' : '-';
-    if (frame % 4 === 0) {
+    if (frame % 10 === 0) $('latFrame').textContent = `${frameMs.toFixed(1)} ms (${Math.round(1000 / frameMs)} fps)`;
+    if (frame % 2 === 0) {
       if (audio.pitch) {
         const n = noteName(audio.pitch);
         $('hz').textContent = audio.pitch.toFixed(1) + ' Hz';
@@ -226,22 +262,150 @@ function analyse() {
   }
 }
 
-/* ---------- visualization (placeholder) ---------- */
-const viz = $('viz'), g = viz.getContext('2d');
-function resize() { const d = devicePixelRatio || 1; viz.width = innerWidth * d; viz.height = innerHeight * d; }
-addEventListener('resize', resize); resize();
+/* ---------- modes ----------
+   each mode: { name, init(canvas) once, draw(dt, time) every frame }
+   each gets its own canvas (a canvas can't switch between 2d and webgl) */
 
-function draw() {
-  requestAnimationFrame(draw);
-  const w = viz.width, h = viz.height;
-  g.fillStyle = 'rgba(0,0,0,0.2)'; g.fillRect(0, 0, w, h);
-  const r = Math.min(w, h) * (0.05 + audio.level * 0.4);
-  const hue = 220 - audio.bright * 180; // dark tone = blue, bright tone = orange
-  g.strokeStyle = `hsl(${hue} 70% ${45 + audio.level * 25}%)`;
-  g.lineWidth = (1 + audio.level * 6) * (devicePixelRatio || 1);
-  g.beginPath(); g.arc(w / 2, h / 2, r, 0, Math.PI * 2); g.stroke();
+function makeCanvas() {
+  const c = document.createElement('canvas');
+  c.className = 'viz'; c.hidden = true;
+  document.body.prepend(c);
+  return c;
 }
-draw();
+function fit(c, maxDpr = 2) {
+  const d = Math.min(devicePixelRatio || 1, maxDpr);
+  const w = Math.round(innerWidth * d), h = Math.round(innerHeight * d);
+  if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+}
+
+const MODES = {
+  mandelbrot: {
+    name: 'Mandelbrot',
+    init(c) {
+      const gl = this.gl = c.getContext('webgl', { antialias: false, desynchronized: true, alpha: false, powerPreference: 'high-performance' });
+      if (!gl) throw new Error('WebGL not available');
+      const vs = `attribute vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }`;
+      const fs = `
+        precision highp float;
+        uniform vec2 res, center;
+        uniform float scale, rot, hue, bright, level, kick, cycle;
+        uniform int maxIt;
+        void main() {
+          vec2 uv = (gl_FragCoord.xy - 0.5 * res) / res.y;
+          float cs = cos(rot), sn = sin(rot);
+          uv = mat2(cs, -sn, sn, cs) * uv;
+          vec2 c = center + uv * scale, z = vec2(0.);
+          float n = -1.;
+          for (int k = 0; k < 1000; k++) {
+            if (k >= maxIt) break;
+            z = vec2(z.x * z.x - z.y * z.y, 2. * z.x * z.y) + c;
+            if (dot(z, z) > 256.) { n = float(k); break; }
+          }
+          if (n < 0.) { gl_FragColor = vec4(vec3(kick * 0.06), 1.); return; } // inside the set
+          float sm = n - log2(log2(dot(z, z))) + 4.;           // smooth iteration count
+          float t = sm * 0.025 + hue - cycle;
+          vec3 col = 0.5 + 0.5 * cos(6.28318 * (t + vec3(0., 0.08 + bright * 0.25, 0.16 + bright * 0.5)));
+          float edge = pow(clamp(sm / float(maxIt), 0., 1.), 0.5); // brighter near the boundary
+          col *= (0.25 + 0.75 * edge) * (0.45 + 0.9 * level + 0.6 * kick);
+          gl_FragColor = vec4(col, 1.);
+        }`;
+      const sh = (type, src) => {
+        const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+        return s;
+      };
+      const pr = this.pr = gl.createProgram();
+      gl.attachShader(pr, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, fs));
+      gl.linkProgram(pr); gl.useProgram(pr);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+      const loc = gl.getAttribLocation(pr, 'p');
+      gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+      this.u = {};
+      for (const n of ['res','center','scale','rot','hue','bright','level','kick','cycle','maxIt'])
+        this.u[n] = gl.getUniformLocation(pr, n);
+      // zoom target: seahorse valley. float32 runs out of detail around scale 1e-5,
+      // so the zoom goes in and back out again.
+      this.center = [-0.743643887037151, 0.131825904205330];
+      this.phase = 0; this.rot = 0; this.cycle = 0; this.hx = 1; this.hy = 0;
+    },
+    draw(dt) {
+      const gl = this.gl, c = gl.canvas;
+      fit(c, 1.5);
+      gl.viewport(0, 0, c.width, c.height);
+
+      // louder = faster zoom; a strum gives a shove
+      this.phase += dt * (0.015 + audio.level * 0.12 + audio.kick * 0.08);
+      const tri = 1 - Math.abs((this.phase % 2) - 1);              // 0 → 1 → 0
+      const ease = tri * tri * (3 - 2 * tri);
+      const scale = Math.exp(Math.log(3) + (Math.log(2e-5) - Math.log(3)) * ease);
+      this.rot += dt * (0.02 + audio.level * 0.15);
+      this.cycle += dt * (0.03 + audio.level * 0.2);
+
+      // pitch → colour: each note name gets its own hue, eased around the colour wheel
+      if (audio.pitch) {
+        const pc = ((12 * Math.log2(audio.pitch / 440) + 69) % 12 + 12) % 12;
+        const a = pc / 12 * Math.PI * 2, k = Math.min(1, dt * 15);
+        this.hx += (Math.cos(a) - this.hx) * k; this.hy += (Math.sin(a) - this.hy) * k;
+      }
+      const hue = Math.atan2(this.hy, this.hx) / (Math.PI * 2);
+      const maxIt = Math.round(Math.min(800, 80 + 60 * Math.log2(3 / scale)));
+
+      const u = this.u;
+      gl.uniform2f(u.res, c.width, c.height);
+      gl.uniform2f(u.center, this.center[0], this.center[1]);
+      gl.uniform1f(u.scale, scale); gl.uniform1f(u.rot, this.rot);
+      gl.uniform1f(u.hue, hue); gl.uniform1f(u.bright, audio.bright);
+      gl.uniform1f(u.level, audio.level); gl.uniform1f(u.kick, audio.kick);
+      gl.uniform1f(u.cycle, this.cycle); gl.uniform1i(u.maxIt, maxIt);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    },
+  },
+
+  ring: {
+    name: 'Test ring',
+    init(c) { this.g = c.getContext('2d', { desynchronized: true, alpha: false }); },
+    draw() {
+      const g = this.g, c = g.canvas;
+      fit(c);
+      const w = c.width, h = c.height;
+      g.fillStyle = 'rgba(0,0,0,0.2)'; g.fillRect(0, 0, w, h);
+      const r = Math.min(w, h) * (0.05 + audio.level * 0.4);
+      g.strokeStyle = `hsl(${220 - audio.bright * 180} 70% ${45 + audio.level * 25}%)`;
+      g.lineWidth = (1 + audio.level * 6) * (devicePixelRatio || 1);
+      g.beginPath(); g.arc(w / 2, h / 2, r, 0, Math.PI * 2); g.stroke();
+    },
+  },
+};
+
+let current = null;
+function setMode(key) {
+  if (!MODES[key]) key = Object.keys(MODES)[0];
+  const m = MODES[key];
+  try {
+    if (!m.canvas) { m.canvas = makeCanvas(); m.init(m.canvas); }
+  } catch (e) { setMsg(`${m.name}: ${e.message}`, true); return; }
+  for (const k in MODES) if (MODES[k].canvas) MODES[k].canvas.hidden = k !== key;
+  current = m;
+  $('mode').value = key;
+  try { localStorage.setItem('mode', key); } catch {}
+}
+
+const modeSel = $('mode');
+for (const k in MODES) {
+  const o = document.createElement('option'); o.value = k; o.textContent = MODES[k].name; modeSel.appendChild(o);
+}
+modeSel.onchange = () => setMode(modeSel.value);
+let saved = null; try { saved = localStorage.getItem('mode'); } catch {}
+setMode(saved || 'mandelbrot');
+
+let last = performance.now();
+function frameLoop(now) {
+  requestAnimationFrame(frameLoop);
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (current) current.draw(dt, now / 1000);
+}
+requestAnimationFrame(frameLoop);
 
 $('start').onclick = start;
 $('stop').onclick = stop;
