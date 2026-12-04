@@ -74,21 +74,25 @@ export function initialFeatures() {
     notesCount: 0,      //       how many different note names are ringing
     chord: '',          //       e.g. 'G', 'Am', 'E7' ('' = no clear chord)
     chordRoot: -1,      // 0..11 root of the chord (C = 0), -1 = none
-    chordQuality: '',   //       'maj' 'min' '7' 'm7' 'maj7' 'sus2' 'sus4' ('' = none)
+    chordQuality: '',   //       'maj' 'min' '5' '7' 'm7' 'maj7' 'sus2' 'sus4' 'dim' ('' = none)
     chordNotes: [],     //       note numbers 0..11 in the chord, root first
+    bass: 0,            //       lowest strong note right now (MIDI, 0 = none)
     chordConfidence: 0, // 0..1
   };
 }
 
-// chord shapes (semitones above the root)
+// chord shapes (semitones above the root). cost = how much extra evidence a
+// fancier chord needs before it beats a plain one.
 const CHORDS = [
-  { suffix: '', notes: [0, 4, 7] },
-  { suffix: 'm', notes: [0, 3, 7] },
-  { suffix: '7', notes: [0, 4, 7, 10] },
-  { suffix: 'm7', notes: [0, 3, 7, 10] },
-  { suffix: 'maj7', notes: [0, 4, 7, 11] },
-  { suffix: 'sus2', notes: [0, 2, 7] },
-  { suffix: 'sus4', notes: [0, 5, 7] },
+  { suffix: '', quality: 'maj', notes: [0, 4, 7], cost: 0 },
+  { suffix: 'm', quality: 'min', notes: [0, 3, 7], cost: 0 },
+  { suffix: '5', quality: '5', notes: [0, 7], cost: 0.12 },
+  { suffix: '7', quality: '7', notes: [0, 4, 7, 10], cost: 0.08 },
+  { suffix: 'm7', quality: 'm7', notes: [0, 3, 7, 10], cost: 0.08 },
+  { suffix: 'maj7', quality: 'maj7', notes: [0, 4, 7, 11], cost: 0.08 },
+  { suffix: 'sus2', quality: 'sus2', notes: [0, 2, 7], cost: 0.06 },
+  { suffix: 'sus4', quality: 'sus4', notes: [0, 5, 7], cost: 0.06 },
+  { suffix: 'dim', quality: 'dim', notes: [0, 3, 6], cost: 0.1 },
 ];
 
 export class Features {
@@ -118,14 +122,31 @@ export class Features {
     this.prevDb = new Float32Array(this.fast.frequencyBinCount).fill(-90);
     this.slowDb = new Float32Array(this.slow.frequencyBinCount);
     this.nsdf = new Float32Array(this.fast.fftSize);
-    this.chromaRaw = new Float32Array(12);
+    // chord detection
+    this.chordOpts = {
+      maxHz: 2500,       // ignore peaks above this
+      peakRange: 40,     // dB below the loudest peak that still counts
+      magPow: 0.3,       // how much louder peaks dominate (1 = by amplitude, 0.5 = gentler)
+      bassLevel: 0.05,   // how strong (vs loudest) the lowest peak must be to count as the bass
+      present: 0.4,      // share of the strongest note name for a note to count as "in" the chord
+      missPenalty: 0.3,  // penalty for chord notes that aren't there
+      costScale: 1.5,      // scales how much evidence fancier chords need (see CHORDS)
+      bassBonus: 0.05,    // bonus when the bass is the root, penalty when it's not in the chord
+      switchMargin: 0.05,// how much better a new chord must be to switch mid-strum
+      skipAttack: 0.1,   // seconds to ignore after each attack (pick noise)
+      singleNote: 0.9,   // if this share of the sound fits one note's overtones, it's a note, not a chord
+    };
+    this.frameChroma = new Float32Array(12);
+    this.singleShare = 0; this.singleAvg = 0;
+    this.acc = new Float32Array(12);     // notes collected over the current strum
+    this.bassAcc = new Float32Array(12); // lowest notes collected over the current strum
+    this.accOnset = -1; this.decidedOnset = -1; this.accFrames = 0; this.lastPlaying = -Infinity;
 
     this.f = initialFeatures();
     this.lastT = performance.now() / 1000;
     this.frame = 0;
     this.recentRms = [];    // [time, rms] for the last ~60 ms
     this.prevRatio = 1;
-    this.chordCandidate = '';
     this.lastOnset = -Infinity;
     this.onsetPeakDb = -180;
     this.onsets = [];       // times of recent attacks
@@ -283,7 +304,7 @@ export class Features {
     }
 
     // ── harmony (every third frame) ──
-    if (this.frame % 3 === 0) this.updateHarmony(dt * 3);
+    if (this.frame % 3 === 0) this.updateHarmony(dt * 3, t);
 
     return f;
   }
@@ -322,54 +343,126 @@ export class Features {
     return { hz: sr / (pick + shift), clarity: clamp01(b) };
   }
 
-  updateHarmony(dt) {
-    const f = this.f, raw = this.chromaRaw;
-    this.slow.getFloatFrequencyData(this.slowDb);
-    raw.fill(0);
-    if (f.playing) {
-      const binHz = this.sr / this.slow.fftSize;
-      const i0 = Math.ceil(75 / binHz), i1 = Math.floor(2500 / binHz);
-      for (let i = i0; i <= i1; i++) {
-        const mag = 10 ** (this.slowDb[i] / 20);
-        const midi = 69 + 12 * Math.log2((i * binHz) / 440), n = Math.round(midi);
-        const centred = 1 - 2 * Math.abs(midi - n); // favour bins right on a note
-        raw[((n % 12) + 12) % 12] += mag * centred;
-      }
-      const mx = Math.max(...raw);
-      if (mx > 0) for (let i = 0; i < 12; i++) raw[i] /= mx;
+  // ── harmony ──
+  // 1. find the real peaks in the fine spectrum (not every bin, so energy doesn't smear)
+  // 2. add each peak to its note name (C..B), focusing on where guitar notes live, not high overtones
+  // 3. the lowest strong peak is the bass, a strong hint for the chord's root
+  chromaFromPeaks(out) {
+    const o = this.chordOpts, db = this.slowDb, binHz = this.sr / this.slow.fftSize;
+    const i0 = Math.ceil(70 / binHz), i1 = Math.min(db.length - 2, Math.floor(o.maxHz / binHz));
+    let maxDb = -200;
+    for (let i = i0; i <= i1; i++) if (db[i] > maxDb) maxDb = db[i];
+    out.fill(0);
+    const peaks = []; // [hz, amp] of low peaks, for finding the bass
+    // how much of the sound sits on one note's overtones (the detected pitch); high = a single note
+    const f0 = this.f.hasPitch ? this.f.pitchHz : 0;
+    let onF0 = 0, all = 0;
+    for (let i = i0; i <= i1; i++) {
+      const b = db[i];
+      if (!(b > db[i - 1] && b >= db[i + 1] && b > maxDb - o.peakRange)) continue;
+      const a = db[i - 1], c = db[i + 1], den = a - 2 * b + c;
+      const p = den ? (0.5 * (a - c)) / den : 0;
+      const hz = (i + p) * binHz;
+      const midi = 69 + 12 * Math.log2(hz / 440), n = Math.round(midi);
+      if (Math.abs(midi - n) > 0.35) continue; // between notes: noise, not a note
+      const amp = 10 ** ((b - 0.25 * (a - c) * p - maxDb) / 20); // 0..1 vs loudest peak
+      out[((n % 12) + 12) % 12] += amp ** o.magPow;
+      if (hz < 1000) peaks.push([hz, amp, n]);
+      all += amp;
+      if (f0) { const h = Math.round(hz / f0); if (h >= 1 && Math.abs(hz - h * f0) < hz * 0.015) onF0 += amp; }
     }
-    let count = 0, norm = 0;
+    // bass = lowest strong peak that has a string's overtones (2x or 3x its frequency).
+    // A peak with no overtones is usually the guitar body booming (~100 Hz), not a note.
+    this.singleShare = all ? onF0 / all : 0;
+    const near = (hz, min) => peaks.some(([h, a]) => Math.abs(h - hz) < hz * 0.03 && a > min);
+    for (const [hz, amp, n] of peaks) {
+      if (hz > 330) break;
+      if (amp > o.bassLevel && (near(2 * hz, 0.03) || near(3 * hz, 0.03))) return n;
+    }
+    return 0;
+  }
+
+  updateHarmony(dt, t) {
+    const f = this.f, o = this.chordOpts, acc = this.acc;
+    this.slow.getFloatFrequencyData(this.slowDb);
+
+    // new strum: start collecting afresh once the attack noise has passed
+    if (this.lastOnset !== this.accOnset && t - this.lastOnset >= o.skipAttack) {
+      this.accOnset = this.lastOnset;
+      acc.fill(0); this.bassAcc.fill(0);
+      this.accFrames = 0;
+    }
+    f.bass = 0;
+    if (f.playing && t - this.lastOnset >= o.skipAttack) {
+      const bass = this.chromaFromPeaks(this.frameChroma);
+      f.bass = bass;
+      this.singleAvg = this.accFrames ? this.singleAvg * 0.7 + this.singleShare * 0.3 : this.singleShare;
+      const fm = Math.max(...this.frameChroma);
+      if (fm > 0) {
+        for (let i = 0; i < 12; i++) acc[i] += this.frameChroma[i] / fm;
+        if (bass) this.bassAcc[bass % 12] += 1;
+        this.accFrames++;
+      }
+    }
+    // shown chroma: what's been ringing this strum
+    const mx = Math.max(...acc);
+    let count = 0;
     for (let i = 0; i < 12; i++) {
-      f.chroma[i] = follow(f.chroma[i], raw[i], 0.05, 0.4, dt);
-      if (f.chroma[i] > 0.5) count++;
-      norm += f.chroma[i] ** 2;
+      const c = mx > 0 ? acc[i] / mx : 0;
+      f.chroma[i] = follow(f.chroma[i], c, 0.05, 0.3, dt);
+      if (c > o.present) count++;
     }
     f.notesCount = count;
 
-    // best matching chord shape (cosine similarity)
-    let best = 0, name = '', bestRoot = -1, bestCh = null;
-    if (norm > 0 && count >= 2 && !(f.hasPitch && f.clarity > 0.92)) {
-      norm = Math.sqrt(norm);
-      for (let root = 0; root < 12; root++) {
-        for (const ch of CHORDS) {
-          let s = 0;
-          for (const iv of ch.notes) s += f.chroma[(root + iv) % 12];
-          // overtones make extra notes appear, so 4-note chords must clearly beat the triad
-          const score = (s / (Math.sqrt(ch.notes.length) * norm)) * (ch.notes.length > 3 ? 0.94 : 1);
-          if (score > best) { best = score; name = NOTE_NAMES[root] + ch.suffix; bestRoot = root; bestCh = ch; }
+    if (!f.playing) {
+      if (t - this.lastPlaying > 1.5) this.setChord(null);
+      return;
+    }
+    this.lastPlaying = t;
+    if (this.accFrames < 2 || count < 2 || mx <= 0) return;
+    // one note ringing: its overtones look like a chord, so don't name one
+    if (this.singleAvg > o.singleNote) { this.setChord(null); return; }
+
+    // score every chord shape on every root
+    let total = 0;
+    for (let i = 0; i < 12; i++) total += acc[i] / mx;
+    let bassPc = -1, bm = 0;
+    for (let i = 0; i < 12; i++) if (this.bassAcc[i] > bm) { bm = this.bassAcc[i]; bassPc = i; }
+    let best = null, current = null;
+    for (let root = 0; root < 12; root++) {
+      for (const ch of CHORDS) {
+        let inside = 0, missing = 0;
+        for (const iv of ch.notes) {
+          const c = acc[(root + iv) % 12] / mx;
+          inside += c;
+          if (c < o.present) missing++;
         }
+        let score = inside / total - o.missPenalty * (missing / ch.notes.length) - ch.cost * o.costScale;
+        if (bassPc >= 0) {
+          if (bassPc === root) score += o.bassBonus;
+          else if (!ch.notes.some(iv => (root + iv) % 12 === bassPc)) score -= o.bassBonus;
+        }
+        const cand = { root, ch, score, name: NOTE_NAMES[root] + ch.suffix };
+        if (!best || score > best.score) best = cand;
+        if (cand.name === f.chord) current = cand;
       }
     }
-    // a chord name has to win twice in a row (~0.1 s) before it's shown
-    const stable = name === this.chordCandidate;
-    this.chordCandidate = best > 0.75 ? name : '';
-    if (best > 0.75 && stable) {
-      f.chord = name; f.chordConfidence = best;
-      f.chordRoot = bestRoot;
-      f.chordQuality = bestCh.suffix === '' ? 'maj' : bestCh.suffix === 'm' ? 'min' : bestCh.suffix;
-      f.chordNotes = bestCh.notes.map(iv => (bestRoot + iv) % 12);
+    // stick with the current chord unless the new one clearly wins (always re-decide on a new strum)
+    const fresh = this.accOnset !== this.decidedOnset;
+    if (fresh || !current || best.score > current.score + o.switchMargin) {
+      this.setChord(best);
+      this.decidedOnset = this.accOnset;
     }
-    else if (best <= 0.75) { f.chordConfidence = follow(f.chordConfidence, 0, 0.1, 0.3, dt); if (f.chordConfidence < 0.3) { f.chord = ''; f.chordRoot = -1; f.chordQuality = ''; f.chordNotes = []; } }
+    f.chordConfidence = clamp01(best.score);
+  }
+
+  setChord(c) {
+    const f = this.f;
+    if (!c) { f.chord = ''; f.chordRoot = -1; f.chordQuality = ''; f.chordNotes = []; f.chordConfidence = 0; return; }
+    f.chord = c.name;
+    f.chordRoot = c.root;
+    f.chordQuality = c.ch.quality;
+    f.chordNotes = c.ch.notes.map(iv => (c.root + iv) % 12);
   }
 }
 

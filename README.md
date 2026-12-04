@@ -48,7 +48,9 @@ Full descriptions are at the top of `features.js`.
 
 Good to know:
 - Pitch works on single notes. On chords `hasPitch` is false; use `chord` / `chroma` instead.
-- Chord names are a best guess. Overtones can make a chord read as its 7th version for a moment.
+- Chords: about 87% right root + major/minor on a real acoustic recording (72% exact name).
+  Same-note chords get mixed up (Em7 vs G, Em vs Em7). The bass note is used to tell them apart.
+- Chord settings live in `feat.chordOpts` (tuned on a real recording, see Test).
 - If attacks double-trigger or miss soft notes, change `feat.sensitivity` (default 1).
 
 ## Add a mode
@@ -70,6 +72,17 @@ node test/features.test.mjs
 ```
 
 Plays fake guitar sounds into `features.js` and checks attacks, notes, chords and tempo. No browser needed.
+
+```
+node test/chords.test.mjs [recording.wav]
+```
+
+Scores chord detection on a real recording: Em7, A, Cmaj7, Bm7, G, D, C, Am, E, Em, Dsus2, E7,
+each strummed 4 times with a short silence between. Record one from your interface with:
+
+```
+parecord --channels=1 --format=s16le --file-format=wav test/recordings/chords.wav
+```
 
 ## Tips
 
