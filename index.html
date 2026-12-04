@@ -372,7 +372,8 @@ const MODES = {
       if (f.chordRoot >= 0) target = chordPalette(f.chordNotes, f.chordQuality, f.brightness);
       else if (f.hasPitch) target = chordPalette([f.pitchClass], 'note', f.brightness);
       if (target) {
-        const e = 1 - Math.exp(-dt / (0.15 + 0.6 * S));
+        // colours follow chord changes quickly (~0.15 s); motion keeps the slower smoothing
+        const e = 1 - Math.exp(-dt / (0.05 + 0.15 * S));
         for (let i = 0; i < 4; i++) for (let j = 0; j < 3; j++) this.pal[i][j] += (target[i][j] - this.pal[i][j]) * e;
       }
       for (let j = 0; j < 3; j++) this.inside[j] = this.pal[0][j] * 0.12; // deep tint of the root

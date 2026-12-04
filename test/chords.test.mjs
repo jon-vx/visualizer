@@ -58,8 +58,16 @@ const close = (a, b) => a && b && root(a) === root(b) && isMinor(a) === isMinor(
 
 export function evaluate(samples, sr, segs, labels, opts) {
   const segOf = t => segs.findIndex(([a, b]) => t >= a + 0.25 && t <= b);
-  const hits = segs.map(() => ({ frames: 0, exact: 0, close: 0, said: {} })); // frames with no chord count as misses
+  const hits = segs.map(() => ({ frames: 0, exact: 0, close: 0, said: {}, firstClose: null })); // frames with no chord count as misses
   run(Features, samples, (f, t) => {
+    // how long after a chord starts until it's named right (root + major/minor)
+    // (timed from the first attack in the segment)
+    const s = segs.findIndex(([a, b]) => t >= a - 0.05 && t <= b);
+    if (s >= 0 && s < labels.length) {
+      const h = hits[s];
+      if (f.onset && h.firstOnset == null) h.firstOnset = t;
+      if (h.firstOnset != null && h.firstClose === null && close(f.chord, labels[s])) h.firstClose = t - h.firstOnset;
+    }
     const k = segOf(t);
     if (k < 0 || k >= labels.length) return;
     const h = hits[k], said = f.chord || '(none)';
@@ -79,11 +87,14 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const segs = segments(samples, sr);
   console.log(`${file.split('/').pop()}: ${(samples.length / sr).toFixed(1)} s, ${segs.length} segments (expected ${order.length})`);
   const hits = evaluate(samples, sr, segs, order);
-  let E = 0, C = 0, N = 0;
+  let E = 0, C = 0, N = 0; const lat = [];
   hits.slice(0, order.length).forEach((h, k) => {
     const top = Object.entries(h.said).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([c, n]) => `${c} ${Math.round(100 * n / h.frames)}%`).join(', ');
     console.log(`${(order[k] || '?').padEnd(6)} ${segs[k][0].toFixed(1).padStart(5)}s  exact ${String(Math.round(100 * h.exact / (h.frames || 1))).padStart(3)}%  close ${String(Math.round(100 * h.close / (h.frames || 1))).padStart(3)}%   heard: ${top || '-'}`);
     E += h.exact; C += h.close; N += h.frames;
+    if (h.firstClose !== null) lat.push(h.firstClose);
   });
+  lat.sort((a, b) => a - b);
+  console.log(`time to name a new chord: median ${(lat[lat.length >> 1] * 1000).toFixed(0)} ms, slowest ${(lat[lat.length - 1] * 1000).toFixed(0)} ms`);
   console.log(`overall: exact ${Math.round(100 * E / N)}%, close (right root + major/minor) ${Math.round(100 * C / N)}%`);
 }
