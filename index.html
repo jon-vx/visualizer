@@ -43,6 +43,8 @@
   #clip { color: #555; font-weight: 600; }
   #clip.on { color: #f55; }
   #feats .rows { grid-template-columns: 120px 1fr; }
+  .slider { display: flex; gap: 8px; align-items: center; color: #888; margin-bottom: 4px; }
+  .slider input { flex: 1; }
   .fbar { height: 6px; margin-top: 7px; background: #2a2a2a; border-radius: 3px; overflow: hidden; }
   .fbar i { display: block; height: 100%; width: 0; background: #8ab4f8; }
   .chroma { display: flex; gap: 2px; height: 34px; align-items: flex-end; }
@@ -58,6 +60,7 @@
 <div id="panel">
   <h2>Mode</h2>
   <select id="mode"></select>
+  <label class="slider">smoothing <input type="range" id="smooth" min="0" max="1" step="0.05" value="0.6"> <span id="smoothVal">0.6</span></label>
 
   <h2>Input</h2>
   <select id="devices"><option value="">press start to list inputs</option></select>
@@ -92,6 +95,11 @@
 
 <script type="module">
 import { Features, FEATURE_GROUPS, NOTE_NAMES, initialFeatures } from './features.js';
+
+const settings = { smooth: 0.6 };
+// ease toward target; separate time constants (seconds) for going up and coming down
+const follow = (cur, target, up, down, dt) =>
+  cur + (target - cur) * (1 - Math.exp(-dt / (target > cur ? up : down)));
 
 const $ = id => document.getElementById(id);
 let ctx = null, stream = null, feat = null;
@@ -251,12 +259,12 @@ const MODES = {
             z = vec2(z.x * z.x - z.y * z.y, 2. * z.x * z.y) + c;
             if (dot(z, z) > 256.) { n = float(k); break; }
           }
-          if (n < 0.) { gl_FragColor = vec4(vec3(kick * 0.06), 1.); return; } // inside the set
+          if (n < 0.) { gl_FragColor = vec4(vec3(kick * 0.03), 1.); return; } // inside the set
           float sm = n - log2(log2(dot(z, z))) + 4.;           // smooth iteration count
           float t = sm * 0.025 + hue - cycle;
           vec3 col = 0.5 + 0.5 * cos(6.28318 * (t + vec3(0., 0.08 + bright * 0.25, 0.16 + bright * 0.5)));
           float edge = pow(clamp(sm / float(maxIt), 0., 1.), 0.5); // brighter near the boundary
-          col *= (0.25 + 0.75 * edge) * (0.45 + 0.9 * level + 0.6 * kick);
+          col *= (0.25 + 0.75 * edge) * (0.55 + 0.6 * level + 0.25 * kick);
           gl_FragColor = vec4(col, 1.);
         }`;
       const sh = (type, src) => {
@@ -278,6 +286,7 @@ const MODES = {
       // so the zoom goes in and back out again.
       this.center = [-0.743643887037151, 0.131825904205330];
       this.phase = 0; this.rot = 0; this.cycle = 0; this.hx = 1; this.hy = 0;
+      this.v = 0; this.a = 0; this.b = 0; // smoothed volume / attack / brightness
     },
     draw(dt, f) {
       const gl = this.gl, c = gl.canvas;
@@ -285,17 +294,23 @@ const MODES = {
       gl.viewport(0, 0, c.width, c.height);
 
       // louder = faster zoom; a strum gives a shove
-      this.phase += dt * (0.015 + f.volume * 0.12 + f.attack * 0.08);
+      // smooth the raw features for this mode (the smoothing slider sets how much)
+      const S = settings.smooth;
+      this.v = follow(this.v, f.volume, 0.02 + 0.3 * S, 0.1 + 1.5 * S, dt);
+      this.a = follow(this.a, f.attack, 0.01 + 0.15 * S, 0.1 + 1.0 * S, dt);
+      this.b = follow(this.b, f.brightness, 0.05 + 1.0 * S, 0.05 + 1.0 * S, dt);
+
+      this.phase += dt * (0.015 + this.v * 0.1 + this.a * 0.04);
       const tri = 1 - Math.abs((this.phase % 2) - 1);              // 0 → 1 → 0
       const ease = tri * tri * (3 - 2 * tri);
       const scale = Math.exp(Math.log(3) + (Math.log(2e-5) - Math.log(3)) * ease);
-      this.rot += dt * (0.02 + f.volume * 0.15);
-      this.cycle += dt * (0.03 + f.volume * 0.2);
+      this.rot += dt * (0.02 + this.v * 0.1);
+      this.cycle += dt * (0.03 + this.v * 0.15);
 
       // pitch → colour: each note name gets its own hue, eased around the colour wheel
       if (f.hasPitch) {
         const pc = f.pitchClass + f.cents / 100;
-        const a = pc / 12 * Math.PI * 2, k = Math.min(1, dt * 15);
+        const a = pc / 12 * Math.PI * 2, k = 1 - Math.exp(-dt / (0.03 + 0.6 * S));
         this.hx += (Math.cos(a) - this.hx) * k; this.hy += (Math.sin(a) - this.hy) * k;
       }
       const hue = Math.atan2(this.hy, this.hx) / (Math.PI * 2);
@@ -305,8 +320,8 @@ const MODES = {
       gl.uniform2f(u.res, c.width, c.height);
       gl.uniform2f(u.center, this.center[0], this.center[1]);
       gl.uniform1f(u.scale, scale); gl.uniform1f(u.rot, this.rot);
-      gl.uniform1f(u.hue, hue); gl.uniform1f(u.bright, f.brightness);
-      gl.uniform1f(u.level, f.volume); gl.uniform1f(u.kick, f.attack);
+      gl.uniform1f(u.hue, hue); gl.uniform1f(u.bright, this.b);
+      gl.uniform1f(u.level, this.v); gl.uniform1f(u.kick, this.a);
       gl.uniform1f(u.cycle, this.cycle); gl.uniform1i(u.maxIt, maxIt);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
@@ -316,13 +331,15 @@ const MODES = {
     name: 'Test ring',
     init(c) { this.g = c.getContext('2d', { desynchronized: true, alpha: false }); },
     draw(dt, f) {
-      const g = this.g, c = g.canvas;
+      const g = this.g, c = g.canvas, S = settings.smooth;
+      this.v = follow(this.v || 0, f.volume, 0.02 + 0.3 * S, 0.1 + 1.5 * S, dt);
+      this.b = follow(this.b || 0, f.brightness, 0.05 + 1.0 * S, 0.05 + 1.0 * S, dt);
       fit(c);
       const w = c.width, h = c.height;
       g.fillStyle = 'rgba(0,0,0,0.2)'; g.fillRect(0, 0, w, h);
-      const r = Math.min(w, h) * (0.05 + f.volume * 0.4);
-      g.strokeStyle = `hsl(${220 - f.brightness * 180} 70% ${45 + f.volume * 25}%)`;
-      g.lineWidth = (1 + f.volume * 6) * (devicePixelRatio || 1);
+      const r = Math.min(w, h) * (0.05 + this.v * 0.4);
+      g.strokeStyle = `hsl(${220 - this.b * 180} 70% ${45 + this.v * 25}%)`;
+      g.lineWidth = (1 + this.v * 6) * (devicePixelRatio || 1);
       g.beginPath(); g.arc(w / 2, h / 2, r, 0, Math.PI * 2); g.stroke();
     },
   },
@@ -340,6 +357,13 @@ function setMode(key) {
   $('mode').value = key;
   try { localStorage.setItem('mode', key); } catch {}
 }
+
+// smoothing slider: 0 = raw and twitchy, 1 = slow and calm. Modes read settings.smooth.
+const smoothEl = $('smooth');
+try { const v = localStorage.getItem('smooth'); if (v !== null) smoothEl.value = v; } catch {}
+const readSmooth = () => { settings.smooth = +smoothEl.value; $('smoothVal').textContent = settings.smooth.toFixed(2); };
+smoothEl.oninput = () => { readSmooth(); try { localStorage.setItem('smooth', smoothEl.value); } catch {} };
+readSmooth();
 
 const modeSel = $('mode');
 for (const k in MODES) {
