@@ -58,16 +58,57 @@ const close = (a, b) => a && b && root(a) === root(b) && isMinor(a) === isMinor(
 
 export function evaluate(samples, sr, segs, labels, opts) {
   const segOf = t => segs.findIndex(([a, b]) => t >= a + 0.25 && t <= b);
-  const hits = segs.map(() => ({ frames: 0, exact: 0, close: 0, said: {} })); // frames with no chord count as misses
+  const hits = segs.map(() => ({ frames: 0, exact: 0, close: 0, said: {}, firstClose: null, flips: 0, famFlips: 0, last: '' })); // frames with no chord count as misses
   run(Features, samples, (f, t) => {
+    // how long after a chord starts until it's named right (root + major/minor)
+    // (timed from the first attack in the segment)
+    const s = segs.findIndex(([a, b]) => t >= a - 0.05 && t <= b);
+    if (s >= 0 && s < labels.length) {
+      const h = hits[s];
+      if (f.onset && h.firstOnset == null) h.firstOnset = t;
+      if (h.firstOnset != null && h.firstClose === null && close(f.chord, labels[s])) h.firstClose = t - h.firstOnset;
+    }
     const k = segOf(t);
     if (k < 0 || k >= labels.length) return;
     const h = hits[k], said = f.chord || '(none)';
+    if (f.chord && h.last && f.chord !== h.last) h.flips++; // chord name changed while holding one chord
+    if (f.chord && h.last && !close(f.chord, h.last)) h.famFlips++; // ...and its root or major/minor changed
+    if (f.chord) h.last = f.chord;
     h.frames++; h.said[said] = (h.said[said] || 0) + 1;
     if (f.chord === labels[k]) h.exact++;
     if (close(f.chord, labels[k])) h.close++;
   }, sr, opts);
   return hits;
+}
+
+// Chord changes with no strum: each chord's ringing part (skipping its attack) joined straight
+// onto the next one's, level-matched, with a short crossfade. Returns ms to follow each change.
+export function legatoTest(samples, sr, segs, labels, opts) {
+  const pieces = [], fade = Math.round(0.03 * sr);
+  segs.slice(0, labels.length).forEach(([a, b]) => {
+    const p = samples.slice(Math.round((a + 0.6) * sr), Math.round(Math.min(b, a + 2.6) * sr));
+    let e = 0; for (const v of p) e += v * v;
+    const g = 0.1 / Math.sqrt(e / p.length + 1e-12);
+    pieces.push(p.map(v => v * g));
+  });
+  const len = pieces.reduce((n, p) => n + p.length - fade, fade), out = new Float32Array(len), starts = [];
+  let pos = 0;
+  pieces.forEach((p, k) => {
+    starts.push(pos / sr);
+    for (let i = 0; i < p.length; i++) {
+      const w = k && i < fade ? i / fade : 1, w2 = k < pieces.length - 1 && i >= p.length - fade ? (p.length - i) / fade : 1;
+      out[pos + i] += p[i] * w * w2;
+    }
+    pos += p.length - fade;
+  });
+  const follow = starts.map(() => null);
+  let good = 0, n = 0;
+  run(Features, out, (f, t) => {
+    let k = starts.length - 1; while (k > 0 && t < starts[k]) k--;
+    if (follow[k] === null && close(f.chord, labels[k])) follow[k] = t - starts[k];
+    if (t - starts[k] > 0.8) { n++; if (close(f.chord, labels[k])) good++; } // settled part
+  }, sr, opts);
+  return { follow: follow.slice(1), settled: good / n }; // first chord has nothing before it
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -79,11 +120,19 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const segs = segments(samples, sr);
   console.log(`${file.split('/').pop()}: ${(samples.length / sr).toFixed(1)} s, ${segs.length} segments (expected ${order.length})`);
   const hits = evaluate(samples, sr, segs, order);
-  let E = 0, C = 0, N = 0;
+  let E = 0, C = 0, N = 0, F = 0, FF = 0; const lat = [];
   hits.slice(0, order.length).forEach((h, k) => {
     const top = Object.entries(h.said).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([c, n]) => `${c} ${Math.round(100 * n / h.frames)}%`).join(', ');
     console.log(`${(order[k] || '?').padEnd(6)} ${segs[k][0].toFixed(1).padStart(5)}s  exact ${String(Math.round(100 * h.exact / (h.frames || 1))).padStart(3)}%  close ${String(Math.round(100 * h.close / (h.frames || 1))).padStart(3)}%   heard: ${top || '-'}`);
     E += h.exact; C += h.close; N += h.frames;
+    if (h.firstClose !== null) lat.push(h.firstClose);
+    F += h.flips; FF += h.famFlips;
   });
+  lat.sort((a, b) => a - b);
+  console.log(`time to name a new chord: median ${(lat[lat.length >> 1] * 1000).toFixed(0)} ms, slowest ${(lat[lat.length - 1] * 1000).toFixed(0)} ms`);
+  console.log(`flicker while holding a chord: ${(F / order.length).toFixed(1)} name changes per chord, ${(FF / order.length).toFixed(1)} root or major/minor changes per chord`);
+  const lg = legatoTest(samples, sr, segs, order);
+  const fl = lg.follow.filter(x => x !== null).sort((a, b) => a - b);
+  console.log(`chord changes with no strum: median ${Math.round(fl[fl.length >> 1] * 1000)} ms to follow, slowest ${Math.round(fl[fl.length - 1] * 1000)} ms, ${lg.follow.length - fl.length} never followed, ${Math.round(lg.settled * 100)}% right once settled`);
   console.log(`overall: exact ${Math.round(100 * E / N)}%, close (right root + major/minor) ${Math.round(100 * C / N)}%`);
 }

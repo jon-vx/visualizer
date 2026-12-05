@@ -132,15 +132,22 @@ export class Features {
       missPenalty: 0.3,  // penalty for chord notes that aren't there
       costScale: 1.5,      // scales how much evidence fancier chords need (see CHORDS)
       bassBonus: 0.05,    // bonus when the bass is the root, penalty when it's not in the chord
-      switchMargin: 0.05,// how much better a new chord must be to switch mid-strum
-      skipAttack: 0.1,   // seconds to ignore after each attack (pick noise)
-      singleNote: 0.9,   // if this share of the sound fits one note's overtones, it's a note, not a chord
+      switchMargin: 0.03,// how much better a new chord must score to count as winning
+      skipAttack: 0.07,   // seconds to ignore after each attack (pick noise)
+      minFrames: 2,      // chord readings needed before naming a chord
+      confirm: 2,        // readings in a row a new chord must win before switching
+      memory: 0.3,       // seconds of evidence the chord detector remembers
+      carry: 0.5,        // how much of the previous strum's evidence carries into the next
+      window: 8192,      // samples the chord detector listens to (8192 = 170 ms at 48 kHz)
+      every: 2,          // check the chord every N frames
+      singleNote: 0.92,   // if this share of the sound fits one note's overtones, it's a note, not a chord
     };
     this.frameChroma = new Float32Array(12);
     this.singleShare = 0; this.singleAvg = 0;
     this.acc = new Float32Array(12);     // notes collected over the current strum
     this.bassAcc = new Float32Array(12); // lowest notes collected over the current strum
-    this.accOnset = -1; this.decidedOnset = -1; this.accFrames = 0; this.lastPlaying = -Infinity;
+    this.rival = ''; this.rivalCount = 0;
+    this.accOnset = -1; this.strumStart = -1; this.accFrames = 0; this.lastPlaying = -Infinity;
 
     this.f = initialFeatures();
     this.lastT = performance.now() / 1000;
@@ -304,7 +311,7 @@ export class Features {
     }
 
     // ── harmony (every third frame) ──
-    if (this.frame % 3 === 0) this.updateHarmony(dt * 3, t);
+    if (this.frame % this.chordOpts.every === 0) this.updateHarmony(dt * this.chordOpts.every, t);
 
     return f;
   }
@@ -384,13 +391,25 @@ export class Features {
 
   updateHarmony(dt, t) {
     const f = this.f, o = this.chordOpts, acc = this.acc;
+    if (this.slow.fftSize !== o.window) { // window size can be changed live
+      this.slow.fftSize = o.window;
+      this.slowDb = new Float32Array(this.slow.frequencyBinCount);
+    }
     this.slow.getFloatFrequencyData(this.slowDb);
 
-    // new strum: start collecting afresh once the attack noise has passed
-    if (this.lastOnset !== this.accOnset && t - this.lastOnset >= o.skipAttack) {
+    // new strum: start collecting afresh. A second attack within 150 ms is the same
+    // strum (a slow strum across the strings), so it doesn't restart.
+    if (this.lastOnset !== this.accOnset) {
+      if (this.lastOnset - this.accOnset > 0.15) {
+        // fade (don't discard) the last strum's evidence: if the chord is the same, one noisy
+        // reading right after the attack can't flip it; a real change takes over in a few readings.
+        // After a silence, start fresh.
+        const k = t - this.lastPlaying > 0.3 ? 0 : o.carry;
+        for (let i = 0; i < 12; i++) { acc[i] *= k; this.bassAcc[i] *= k; }
+        this.accFrames = 0;
+        this.strumStart = this.lastOnset;
+      }
       this.accOnset = this.lastOnset;
-      acc.fill(0); this.bassAcc.fill(0);
-      this.accFrames = 0;
     }
     f.bass = 0;
     if (f.playing && t - this.lastOnset >= o.skipAttack) {
@@ -399,7 +418,9 @@ export class Features {
       this.singleAvg = this.accFrames ? this.singleAvg * 0.7 + this.singleShare * 0.3 : this.singleShare;
       const fm = Math.max(...this.frameChroma);
       if (fm > 0) {
-        for (let i = 0; i < 12; i++) acc[i] += this.frameChroma[i] / fm;
+        // evidence fades over ~memory seconds, so a chord change without a new strum still shows up fast
+        const keep = Math.exp(-dt / o.memory);
+        for (let i = 0; i < 12; i++) { acc[i] = acc[i] * keep + this.frameChroma[i] / fm; this.bassAcc[i] *= keep; }
         if (bass) this.bassAcc[bass % 12] += 1;
         this.accFrames++;
       }
@@ -419,7 +440,7 @@ export class Features {
       return;
     }
     this.lastPlaying = t;
-    if (this.accFrames < 2 || count < 2 || mx <= 0) return;
+    if (this.accFrames < o.minFrames || count < 2 || mx <= 0) return;
     // one note ringing: its overtones look like a chord, so don't name one
     if (this.singleAvg > o.singleNote) { this.setChord(null); return; }
 
@@ -447,12 +468,16 @@ export class Features {
         if (cand.name === f.chord) current = cand;
       }
     }
-    // stick with the current chord unless the new one clearly wins (always re-decide on a new strum)
-    const fresh = this.accOnset !== this.decidedOnset;
-    if (fresh || !current || best.score > current.score + o.switchMargin) {
-      this.setChord(best);
-      this.decidedOnset = this.accOnset;
-    }
+    // early in a strum, follow the best guess freely (it sharpens as the old chord fades
+    // from the window); after that, only switch if the new chord clearly wins
+    // switch when a different chord wins `confirm` readings in a row (≈0.1 s), at any time.
+    // One noisy reading (e.g. right after the pick hits) can't flip it.
+    if (!current) { this.setChord(best); this.rival = ''; this.rivalCount = 0; }
+    else if (best.name !== current.name && best.score > current.score + o.switchMargin) {
+      this.rivalCount = best.name === this.rival ? this.rivalCount + 1 : 1;
+      this.rival = best.name;
+      if (this.rivalCount >= o.confirm) { this.setChord(best); this.rivalCount = 0; }
+    } else this.rivalCount = 0;
     f.chordConfidence = clamp01(best.score);
   }
 
