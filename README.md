@@ -32,14 +32,42 @@ Open http://localhost:8000, click **☰** (top right), pick your input, press **
 
 ## What the code measures
 
-| value | meaning |
-|---|---|
-| `audio.level` | how loud (0 to 1) |
-| `audio.bright` | how bright the tone is (0 to 1) |
-| `audio.pitch` | note frequency in Hz (0 if none, e.g. chords) |
-| `audio.kick` | jumps to 1 on each strum/pluck, then fades |
+`features.js` turns the sound into values every frame. Modes read them from `f`.
+Values marked 0..1 can go straight into a visual. All of them are listed live in the menu.
 
-New modes go in the `MODES` list in `index.html` and just read these values.
+- **Volume**: `volume` 0..1, `intensity` (how hard over the last few seconds), `playing`, `clipping`
+- **Attack**: `onset` (true on the frame a note starts), `attack` (1 on a hit, then fades), `attackStrength`, `attackSharpness` (pick vs thumb), `decay` (how faded the note is), `sinceOnset`
+- **Speed**: `speed` 0..1, `notesPerSec`, `tempo` (BPM guess), `regularity` (how steady)
+- **Pitch**: `hasPitch`, `note` ('A3'), `pitchClass` (0..11), `pitch` 0..1 (low E to high E), `cents`, `clarity`, `vibrato`
+- **Timbre**: `brightness`, `warmth`, `noisiness`, `low` / `mid` / `high`
+- **Harmony**: `chroma` (12 values, one per note name), `notesCount`, `chord` ('G', 'Am', 'E7'...)
+
+Full descriptions are at the top of `features.js`.
+
+Good to know:
+- Pitch works on single notes. On chords `hasPitch` is false; use `chord` / `chroma` instead.
+- Chord names are a best guess. Overtones can make a chord read as its 7th version for a moment.
+- If attacks double-trigger or miss soft notes, change `feat.sensitivity` (default 1).
+
+## Add a mode
+
+Add an entry to `MODES` in `index.html`:
+
+```js
+myMode: {
+  name: 'My mode',
+  init(canvas) { /* runs once */ },
+  draw(dt, f) { /* every frame: f.volume, f.attack, f.pitchClass ... */ },
+},
+```
+
+## Test
+
+```
+node test/features.test.mjs
+```
+
+Plays fake guitar sounds into `features.js` and checks attacks, notes, chords and tempo. No browser needed.
 
 ## Tips
 
