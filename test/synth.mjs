@@ -35,10 +35,12 @@ export function makeSignals() {
   return { s1, s2, s3, s4, s5 };
 }
 export const truth = { s1: [0.1,1.1,2.1,3.1], s2: [0.1,0.6,1.1,1.6,2.1,2.6,3.1], s3: [0.1], s4: Array.from({length:22},(_,k)=>0.1+k*0.125), s5: Array.from({length:8},(_,k)=>0.1+k*0.33) };
-export function run(Features, sig, onFrame) {
-  signal = sig; pos = 0; const feat = new Features(ctx, { connect(){} });
-  let tMs = 0; const fps = 60, step = SR / fps;
-  while (pos + step < sig.length) { pos += step; tMs += 1000 / fps; onFrame(feat.update(tMs), tMs / 1000); }
+export function run(Features, sig, onFrame, sr = SR, opts = null) {
+  signal = sig; pos = 0;
+  const feat = new Features({ ...ctx, sampleRate: sr }, { connect(){} });
+  if (opts) Object.assign(feat.chordOpts, opts);
+  let tMs = 0; const fps = 60, step = sr / fps;
+  while (pos + step < sig.length) { pos += Math.round(step); tMs += 1000 / fps; onFrame(feat.update(tMs), tMs / 1000); }
 }
 // score detected onset times against truth
 export function score(on, tr) {
