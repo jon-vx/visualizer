@@ -18,16 +18,18 @@ Open http://localhost:8000, click **☰** (top right), pick your input, press **
 
 - **☰ button** or **Esc**: show/hide the menu
 - **Mode**: pick a visual
+- **Smoothing**: 0 = reacts instantly, 1 = slow and calm
 - **Input**: pick the audio device, start/stop
-- **Device / Sound / Latency**: live info to check everything is working
+- **Device / Level / features / Latency**: live info to check everything is working
 
 ## Modes
 
 - **Mandelbrot**: zooms into the Mandelbrot set
-  - louder = faster zoom and brighter
-  - each strum/pluck = a push and a flash
-  - note played = colour (each note has its own colour)
-  - brighter tone = wider colour spread
+  - play faster = zoom speeds up, slow down = it eases back (no jumps per strum)
+  - the chord's notes make the colours (each note name has its own colour, root on half the bands)
+  - chord type sets the mood: major bright, minor darker, maj7 pale, sus washed out, 7th adds a contrasting accent
+  - each strum = a soft twist/ripple that fades; harder hit = more warp
+  - vibrato = wobble, brighter tone = lighter colours, playing harder = more glow
 - **Test ring**: a circle that grows with volume. Quick check that sound is getting in.
 
 ## What the code measures

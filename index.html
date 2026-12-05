@@ -43,6 +43,8 @@
   #clip { color: #555; font-weight: 600; }
   #clip.on { color: #f55; }
   #feats .rows { grid-template-columns: 120px 1fr; }
+  .slider { display: flex; gap: 8px; align-items: center; color: #888; margin-bottom: 4px; }
+  .slider input { flex: 1; }
   .fbar { height: 6px; margin-top: 7px; background: #2a2a2a; border-radius: 3px; overflow: hidden; }
   .fbar i { display: block; height: 100%; width: 0; background: #8ab4f8; }
   .chroma { display: flex; gap: 2px; height: 34px; align-items: flex-end; }
@@ -58,6 +60,7 @@
 <div id="panel">
   <h2>Mode</h2>
   <select id="mode"></select>
+  <label class="slider">smoothing <input type="range" id="smooth" min="0" max="1" step="0.05" value="0.6"> <span id="smoothVal">0.6</span></label>
 
   <h2>Input</h2>
   <select id="devices"><option value="">press start to list inputs</option></select>
@@ -92,6 +95,11 @@
 
 <script type="module">
 import { Features, FEATURE_GROUPS, NOTE_NAMES, initialFeatures } from './features.js';
+
+const settings = { smooth: 0.6 };
+// ease toward target; separate time constants (seconds) for going up and coming down
+const follow = (cur, target, up, down, dt) =>
+  cur + (target - cur) * (1 - Math.exp(-dt / (target > cur ? up : down)));
 
 const $ = id => document.getElementById(id);
 let ctx = null, stream = null, feat = null;
@@ -228,9 +236,51 @@ function fit(c, maxDpr = 2) {
   if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
 }
 
+/* ---------- chord colours ----------
+   Every note name has its own colour (C red → round the colour wheel → B).
+   A chord's palette = its notes' colours, root on half the bands.
+   The chord's quality sets saturation + lightness (its mood). */
+const QUALITY_LOOK = {
+  //        saturation, lightness
+  maj:  [0.85, 0.55],  // bright, bold
+  min:  [0.60, 0.38],  // darker, muted
+  '7':  [0.90, 0.50],  // saturated, 7th = contrasting accent
+  m7:   [0.50, 0.40],  // dark and soft
+  maj7: [0.45, 0.66],  // pale, dreamy
+  sus2: [0.30, 0.58],  // washed out, floaty
+  sus4: [0.30, 0.52],
+  note: [0.70, 0.50],  // single notes
+};
+const hsl = (h, s, l) => { // h 0..1 → [r,g,b] 0..1
+  const a = s * Math.min(l, 1 - l);
+  const f = n => { const k = (n + h * 12) % 12; return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)); };
+  return [f(0), f(8), f(4)];
+};
+function chordPalette(notes, quality, brightness = 0) {
+  const [sat, light0] = QUALITY_LOOK[quality] || QUALITY_LOOK.note;
+  const light = Math.min(0.75, light0 + brightness * 0.1);
+  const hue = pc => pc / 12;
+  const root = notes[0];
+  if (notes.length === 1) // single note: its colour plus close neighbours
+    return [hsl(hue(root), sat, light), hsl(hue(root) + 0.04, sat, light * 0.8), hsl(hue(root), sat, light * 1.2), hsl(hue(root) - 0.04, sat, light * 0.8)];
+  const third = notes[1], fifth = notes[2], extra = notes[3] ?? notes[2];
+  return [
+    hsl(hue(root), sat, light),
+    hsl(hue(third), sat, light * 0.85),
+    hsl(hue(root), sat * 0.9, light * 1.15),
+    hsl(hue(notes.length > 3 ? extra : fifth), sat, light * 0.85),
+  ];
+}
+
 const MODES = {
   mandelbrot: {
     name: 'Mandelbrot',
+    // What drives what:
+    //   zoom speed   ← how fast you play (notes/strums per second, averaged over a few seconds)
+    //   colour       ← the chord's own notes make the palette (root = half the bands);
+    //                  chord quality sets the mood (major bright, minor dark, maj7 pastel ...)
+    //   warp         ← each strum adds a twist + ripple that swells and fades (bigger hit = more)
+    //   glow         ← overall playing level (slow)
     init(c) {
       const gl = this.gl = c.getContext('webgl', { antialias: false, desynchronized: true, alpha: false, powerPreference: 'high-performance' });
       if (!gl) throw new Error('WebGL not available');
@@ -238,10 +288,26 @@ const MODES = {
       const fs = `
         precision highp float;
         uniform vec2 res, center;
-        uniform float scale, rot, hue, bright, level, kick, cycle;
+        uniform float scale, rot, glow, cycle, warp, wobble, time;
+        uniform vec3 pal0, pal1, pal2, pal3, inside;
+        // 4 colours spread round a loop; x wraps 0..1
+        vec3 palette(float x) {
+          x = fract(x) * 4.;
+          float w0 = max(0., 1. - min(x, 4. - x));
+          float w1 = max(0., 1. - abs(x - 1.));
+          float w2 = max(0., 1. - abs(x - 2.));
+          float w3 = max(0., 1. - abs(x - 3.));
+          return pal0 * w0 + pal1 * w1 + pal2 * w2 + pal3 * w3;
+        }
         uniform int maxIt;
         void main() {
           vec2 uv = (gl_FragCoord.xy - 0.5 * res) / res.y;
+          // warp: twist that grows toward the edges + a soft ripple
+          float r = length(uv);
+          float tw = warp * 0.35 * r + wobble * 0.05 * sin(time * 6.0);
+          float ct = cos(tw), st = sin(tw);
+          uv = mat2(ct, -st, st, ct) * uv;
+          uv *= 1.0 + (warp * 0.03 + wobble * 0.01) * sin(r * 18.0 - time * 3.0);
           float cs = cos(rot), sn = sin(rot);
           uv = mat2(cs, -sn, sn, cs) * uv;
           vec2 c = center + uv * scale, z = vec2(0.);
@@ -251,12 +317,11 @@ const MODES = {
             z = vec2(z.x * z.x - z.y * z.y, 2. * z.x * z.y) + c;
             if (dot(z, z) > 256.) { n = float(k); break; }
           }
-          if (n < 0.) { gl_FragColor = vec4(vec3(kick * 0.06), 1.); return; } // inside the set
-          float sm = n - log2(log2(dot(z, z))) + 4.;           // smooth iteration count
-          float t = sm * 0.025 + hue - cycle;
-          vec3 col = 0.5 + 0.5 * cos(6.28318 * (t + vec3(0., 0.08 + bright * 0.25, 0.16 + bright * 0.5)));
+          if (n < 0.) { gl_FragColor = vec4(inside, 1.); return; } // inside the set
+          float sm = n - log2(log2(dot(z, z))) + 4.;  // smooth iteration count
+          vec3 col = palette(sm * 0.03 - cycle);
           float edge = pow(clamp(sm / float(maxIt), 0., 1.), 0.5); // brighter near the boundary
-          col *= (0.25 + 0.75 * edge) * (0.45 + 0.9 * level + 0.6 * kick);
+          col *= (0.5 + 0.5 * edge) * glow;
           gl_FragColor = vec4(col, 1.);
         }`;
       const sh = (type, src) => {
@@ -264,7 +329,7 @@ const MODES = {
         if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
         return s;
       };
-      const pr = this.pr = gl.createProgram();
+      const pr = gl.createProgram();
       gl.attachShader(pr, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, fs));
       gl.linkProgram(pr); gl.useProgram(pr);
       gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
@@ -272,42 +337,63 @@ const MODES = {
       const loc = gl.getAttribLocation(pr, 'p');
       gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
       this.u = {};
-      for (const n of ['res','center','scale','rot','hue','bright','level','kick','cycle','maxIt'])
+      for (const n of ['res','center','scale','rot','glow','cycle','warp','wobble','time','maxIt','pal0','pal1','pal2','pal3','inside'])
         this.u[n] = gl.getUniformLocation(pr, n);
       // zoom target: seahorse valley. float32 runs out of detail around scale 1e-5,
       // so the zoom goes in and back out again.
       this.center = [-0.743643887037151, 0.131825904205330];
-      this.phase = 0; this.rot = 0; this.cycle = 0; this.hx = 1; this.hy = 0;
+      this.phase = 0; this.rot = 0; this.cycle = 0; this.time = 0;
+      this.pace = 0; this.level = 0; this.warp = 0; this.wobble = 0;
+      this.pal = chordPalette([4, 7, 11], 'min', 0).map(c => [...c]); // start on Em
+      this.inside = [0, 0, 0];
     },
     draw(dt, f) {
       const gl = this.gl, c = gl.canvas;
       fit(c, 1.5);
       gl.viewport(0, 0, c.width, c.height);
+      const S = settings.smooth, k = x => 0.2 + x * S; // time constants grow with the smoothing slider
+      this.time += dt;
 
-      // louder = faster zoom; a strum gives a shove
-      this.phase += dt * (0.015 + f.volume * 0.12 + f.attack * 0.08);
+      // pace: how fast you're playing, 0..1 (6 notes/s = full). Long time constants = no jumps.
+      this.pace = follow(this.pace, Math.min(1, f.notesPerSec / 6), k(2), k(4), dt);
+      this.level = follow(this.level, f.intensity, k(1), k(3), dt);
+
+      this.phase += dt * (0.01 + this.pace * 0.09);
       const tri = 1 - Math.abs((this.phase % 2) - 1);              // 0 → 1 → 0
       const ease = tri * tri * (3 - 2 * tri);
       const scale = Math.exp(Math.log(3) + (Math.log(2e-5) - Math.log(3)) * ease);
-      this.rot += dt * (0.02 + f.volume * 0.15);
-      this.cycle += dt * (0.03 + f.volume * 0.2);
+      this.rot += dt * (0.01 + this.pace * 0.05);
+      this.cycle += dt * (0.02 + this.level * 0.08);
 
-      // pitch → colour: each note name gets its own hue, eased around the colour wheel
-      if (f.hasPitch) {
-        const pc = f.pitchClass + f.cents / 100;
-        const a = pc / 12 * Math.PI * 2, k = Math.min(1, dt * 15);
-        this.hx += (Math.cos(a) - this.hx) * k; this.hy += (Math.sin(a) - this.hy) * k;
+      // colour: palette from the chord (or the single note), crossfading to it
+      let target = null;
+      if (f.chordRoot >= 0) target = chordPalette(f.chordNotes, f.chordQuality, f.brightness);
+      else if (f.hasPitch) target = chordPalette([f.pitchClass], 'note', f.brightness);
+      if (target) {
+        const e = 1 - Math.exp(-dt / (0.15 + 0.6 * S));
+        for (let i = 0; i < 4; i++) for (let j = 0; j < 3; j++) this.pal[i][j] += (target[i][j] - this.pal[i][j]) * e;
       }
-      const hue = Math.atan2(this.hy, this.hx) / (Math.PI * 2);
-      const maxIt = Math.round(Math.min(800, 80 + 60 * Math.log2(3 / scale)));
+      for (let j = 0; j < 3; j++) this.inside[j] = this.pal[0][j] * 0.12; // deep tint of the root
 
+      // warp: each strum adds to it (stronger hit = more), then it fades out
+      if (f.onset) this.warpTarget = Math.min(1.5, (this.warpTarget || 0) + 0.25 + f.attackStrength * 0.5);
+      this.warpTarget = (this.warpTarget || 0) * Math.exp(-dt / k(1));
+      this.warp = follow(this.warp, this.warpTarget, 0.15 + 0.3 * S, k(1), dt); // swells in, never snaps
+      this.wobble = follow(this.wobble, f.vibrato, 0.3, 1, dt);
+
+      const maxIt = Math.round(Math.min(800, 80 + 60 * Math.log2(3 / scale)));
       const u = this.u;
       gl.uniform2f(u.res, c.width, c.height);
       gl.uniform2f(u.center, this.center[0], this.center[1]);
       gl.uniform1f(u.scale, scale); gl.uniform1f(u.rot, this.rot);
-      gl.uniform1f(u.hue, hue); gl.uniform1f(u.bright, f.brightness);
-      gl.uniform1f(u.level, f.volume); gl.uniform1f(u.kick, f.attack);
-      gl.uniform1f(u.cycle, this.cycle); gl.uniform1i(u.maxIt, maxIt);
+      gl.uniform3fv(u.pal0, this.pal[0]); gl.uniform3fv(u.pal1, this.pal[1]);
+      gl.uniform3fv(u.pal2, this.pal[2]); gl.uniform3fv(u.pal3, this.pal[3]);
+      gl.uniform3fv(u.inside, this.inside);
+      gl.uniform1f(u.glow, 0.8 + 0.4 * this.level);
+      gl.uniform1f(u.cycle, this.cycle);
+      gl.uniform1f(u.warp, this.warp); gl.uniform1f(u.wobble, this.wobble);
+      gl.uniform1f(u.time, this.time);
+      gl.uniform1i(u.maxIt, maxIt);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     },
   },
@@ -316,17 +402,22 @@ const MODES = {
     name: 'Test ring',
     init(c) { this.g = c.getContext('2d', { desynchronized: true, alpha: false }); },
     draw(dt, f) {
-      const g = this.g, c = g.canvas;
+      const g = this.g, c = g.canvas, S = settings.smooth;
+      this.v = follow(this.v || 0, f.volume, 0.02 + 0.3 * S, 0.1 + 1.5 * S, dt);
+      this.b = follow(this.b || 0, f.brightness, 0.05 + 1.0 * S, 0.05 + 1.0 * S, dt);
       fit(c);
       const w = c.width, h = c.height;
       g.fillStyle = 'rgba(0,0,0,0.2)'; g.fillRect(0, 0, w, h);
-      const r = Math.min(w, h) * (0.05 + f.volume * 0.4);
-      g.strokeStyle = `hsl(${220 - f.brightness * 180} 70% ${45 + f.volume * 25}%)`;
-      g.lineWidth = (1 + f.volume * 6) * (devicePixelRatio || 1);
+      const r = Math.min(w, h) * (0.05 + this.v * 0.4);
+      g.strokeStyle = `hsl(${220 - this.b * 180} 70% ${45 + this.v * 25}%)`;
+      g.lineWidth = (1 + this.v * 6) * (devicePixelRatio || 1);
       g.beginPath(); g.arc(w / 2, h / 2, r, 0, Math.PI * 2); g.stroke();
     },
   },
 };
+
+// handy in the browser console for poking at modes
+window.visualizer = { MODES, settings, chordPalette };
 
 let current = null;
 function setMode(key) {
@@ -340,6 +431,13 @@ function setMode(key) {
   $('mode').value = key;
   try { localStorage.setItem('mode', key); } catch {}
 }
+
+// smoothing slider: 0 = raw and twitchy, 1 = slow and calm. Modes read settings.smooth.
+const smoothEl = $('smooth');
+try { const v = localStorage.getItem('smooth'); if (v !== null) smoothEl.value = v; } catch {}
+const readSmooth = () => { settings.smooth = +smoothEl.value; $('smoothVal').textContent = settings.smooth.toFixed(2); };
+smoothEl.oninput = () => { readSmooth(); try { localStorage.setItem('smooth', smoothEl.value); } catch {} };
+readSmooth();
 
 const modeSel = $('mode');
 for (const k in MODES) {
