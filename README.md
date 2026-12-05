@@ -19,17 +19,19 @@ Open http://localhost:8000, click **☰** (top right), pick your input, press **
 - **☰ button** or **Esc**: show/hide the menu
 - **Mode**: pick a visual
 - **Smoothing**: 0 = reacts instantly, 1 = slow and calm
+- **Punch**: how hard each strum flashes (0 = off)
 - **Input**: pick the audio device, start/stop
 - **Device / Level / features / Latency**: live info to check everything is working
 
 ## Modes
 
-- **Mandelbrot**: zooms into the Mandelbrot set
+- **Mandelbrot**: zooms into the Mandelbrot set, visiting six different places in turn
   - play faster = zoom speeds up, slow down = it eases back (no jumps per strum)
+  - each strum = the edges flash at once and a wave of light runs outward (see **Punch**)
   - each note name has its own colour; the chord's root, third and fifth make the palette
   - minor = darker and muted, major = bright; extensions (7, maj7, sus) only nudge it,
     so colours stay steady while you hold a chord and change clearly when you switch
-  - each strum = a soft twist/ripple that fades; harder hit = more warp
+  - each strum also adds a soft twist/ripple that fades; harder hit = more warp
   - vibrato = wobble, playing harder = more glow
 - **Test ring**: a circle that grows with volume. Quick check that sound is getting in.
 
@@ -104,4 +106,5 @@ pw-metadata -n settings 0 clock.force-quantum 256
 PULSE_LATENCY_MSEC=5 firefox
 ```
 
-The **Latency** section in the menu shows the buffer sizes and frame time. Frame time over ~17 ms means the visual is too heavy for the GPU.
+The **Latency** section in the menu shows the buffer sizes and frame time.
+Mandelbrot lowers its own resolution when frames run late ("detail 0.8×" next to the frame time) and raises it again when there is room.
