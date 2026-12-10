@@ -74,7 +74,7 @@ export function initialFeatures() {
     notesCount: 0,      //       how many different note names are ringing
     chord: '',          //       e.g. 'G', 'Am', 'E7' ('' = no clear chord)
     chordRoot: -1,      // 0..11 root of the chord (C = 0), -1 = none
-    chordQuality: '',   //       'maj' 'min' '7' 'm7' 'maj7' 'sus2' 'sus4' 'dim' ('' = none)
+    chordQuality: '',   //       'maj' 'min' '7' 'm7' 'maj7' 'sus2' 'sus4' 'dim' 'm7b5' 'dim7' '6' 'm6' ('' = none)
     chordNotes: [],     //       note numbers 0..11 in the chord, root first
     bass: 0,            //       lowest strong note right now (MIDI, 0 = none)
     chordConfidence: 0, // 0..1
@@ -116,9 +116,17 @@ const CHORDS = [
   { suffix: '7', quality: '7', notes: [0, 4, 7, 10] },
   { suffix: 'm7', quality: 'm7', notes: [0, 3, 7, 10] },
   { suffix: 'maj7', quality: 'maj7', notes: [0, 4, 7, 11] },
-  { suffix: 'sus2', quality: 'sus2', notes: [0, 2, 7] },
-  { suffix: 'sus4', quality: 'sus4', notes: [0, 5, 7] },
+  { suffix: 'sus2', quality: 'sus2', notes: [0, 2, 7], noBass: true }, // Dsus2 and Asus4 are the same notes:
+  { suffix: 'sus4', quality: 'sus4', notes: [0, 5, 7], noBass: true }, // the bass doesn't get to pick between them
   { suffix: 'dim', quality: 'dim', notes: [0, 3, 6] },
+  // jazz. `cost` is taken off the match score: these are only named when they clearly fit better
+  // than the common chords above. A 6 has the same notes as a m7 a third lower (C6 = Am7) and a
+  // m6 the same as a m7b5 (Cm6 = Am7b5): the bass note decides, and with no clear bass the
+  // cheaper one wins.
+  { suffix: 'm7b5', quality: 'm7b5', notes: [0, 3, 6, 10], cost: 0.03 },
+  { suffix: 'dim7', quality: 'dim7', notes: [0, 3, 6, 9], cost: 0.02 },
+  { suffix: '6', quality: '6', notes: [0, 4, 7, 9], cost: 0.004 },
+  { suffix: 'm6', quality: 'm6', notes: [0, 3, 7, 9], cost: 0.034 },
 ];
 // every chord on every root, as a 12-note template (1 where the chord has a note), unit length
 const TEMPLATES = [];
@@ -126,9 +134,11 @@ for (let root = 0; root < 12; root++) {
   for (const ch of CHORDS) {
     const t = new Float32Array(12), k = 1 / Math.sqrt(ch.notes.length);
     for (const iv of ch.notes) t[(root + iv) % 12] = k;
-    TEMPLATES.push({ root, ch, t, name: NOTE_NAMES[root] + ch.suffix });
+    TEMPLATES.push({ root, ch, t, name: NOTE_NAMES[root] + ch.suffix, cost: ch.cost || 0, key: [...t].map(x => +(x > 0)).join('') });
   }
 }
+// twin = another chord made of exactly the same notes (only the bass tells them apart)
+for (const T of TEMPLATES) T.twin = T.ch.notes.length > 3 && TEMPLATES.some(U => U !== T && U.key === T.key);
 
 export class Features {
   /**
@@ -183,12 +193,16 @@ export class Features {
       switchMargin: 0,   // lead (0..1 match score) that is ignored as noise
       switchSum: 0.1,    // total lead another chord must build up before the chord switches
       minScore: 0.8,     // how well (0..1) the notes must fit before a chord is named from nothing
+      bassAll: 0.06,     // extra score for a chord whose root is the bass note
+      bassAfter: 0.2,    // seconds after a strum before the bass is read (the guitar's body thumps near 100 Hz first)
+      bassBonus: 0.02,   // between chords made of the same notes (C6 / Am7), how much the bass note counts
       singleNote: 0.92,  // if this share of the sound fits one note's overtones, it's a note, not a chord
     };
     this.frameChroma = new Float32Array(12);
     this.peaks = new Array(400);
     this.singleShare = 0; this.singleAvg = 0;
     this.acc = new Float32Array(12);     // notes collected over the current strum
+    this.bassAcc = new Float32Array(12); this.bassFrames = 0; // which note has been the bass lately
     this.lead = 0; // how far ahead a rival chord has got (see switchSum)
     this.accFrames = 0; this.lastPlaying = -Infinity;
 
@@ -442,7 +456,7 @@ export class Features {
       if (hz > o.rollHz) w *= (o.rollHz / hz) ** o.roll;
       out[((n % 12) + 12) % 12] += w;
       // bass = lowest strong peak that behaves like a string
-      if (!bass && hz < 330 && amp > o.bassLevel && isString) bass = n;
+      if (!bass && hz > 70 && hz < 330 && amp > o.bassLevel && isString) bass = n; // below 70 Hz is hum, not a string
     }
     this.singleShare = all ? onF0 / all : 0;
     return bass;
@@ -473,7 +487,7 @@ export class Features {
     // The notes heard are averaged over the last ~`memory` seconds, every frame, attacks
     // included. No waiting for the strum to settle: on a real recording that was both slower
     // and less accurate. After a silence, start fresh.
-    if (t - this.lastPlaying > 0.3) { acc.fill(0); this.accFrames = 0; }
+    if (t - this.lastPlaying > 0.3) { acc.fill(0); this.bassAcc.fill(0); this.bassFrames = 0; this.accFrames = 0; }
     f.bass = 0;
     if (f.playing) {
       f.bass = this.chromaFromPeaks(this.frameChroma);
@@ -481,7 +495,10 @@ export class Features {
       const fm = Math.max(...this.frameChroma);
       if (fm > 0) {
         const keep = Math.exp(-dt / o.memory);
-        for (let i = 0; i < 12; i++) acc[i] = acc[i] * keep + this.frameChroma[i] / fm;
+        for (let i = 0; i < 12; i++) { acc[i] = acc[i] * keep + this.frameChroma[i] / fm; this.bassAcc[i] *= keep; }
+        // the first moment after a strum the guitar's body thumps around 100 Hz: not a bass note
+        if (t - this.lastOnset > o.bassAfter) { this.bassFrames = this.bassFrames * keep + 1; if (f.bass) this.bassAcc[f.bass % 12]++; }
+        else this.bassFrames *= keep;
         this.accFrames++;
       }
     }
@@ -510,10 +527,12 @@ export class Features {
     for (let i = 0; i < 12; i++) norm += acc[i] * acc[i];
     norm = Math.sqrt(norm);
     let best = null, current = null;
+    const bassA = this.bassFrames > 0 ? o.bassAll / this.bassFrames : 0;
+    const bassK = this.bassFrames > 0 ? o.bassBonus / this.bassFrames : 0; // share of recent readings with this bass
     for (const T of TEMPLATES) {
       let dot = 0;
       for (let i = 0; i < 12; i++) dot += acc[i] * T.t[i];
-      const cand = { root: T.root, ch: T.ch, name: T.name, score: dot / norm };
+      const cand = { root: T.root, ch: T.ch, name: T.name, score: dot / norm - T.cost + (T.twin ? bassK * this.bassAcc[T.root] : 0) + (T.ch.noBass ? 0 : bassA * this.bassAcc[T.root]) };
       if (!best || cand.score > best.score) best = cand;
       if (cand.name === f.chord) current = cand;
     }
