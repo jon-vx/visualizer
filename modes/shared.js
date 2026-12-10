@@ -20,7 +20,7 @@ export function fit(c, maxDpr = 2) {
    root on half the bands, plus its third and fifth. Root or major/minor changes
    = a clearly different palette. Extensions (7, maj7, sus...) only nudge it, so
    the colour stays steady while you hold a chord even if the name wobbles. */
-const MINOR = new Set(['min', 'm7', 'dim']);
+const MINOR = new Set(['min', 'm7', 'dim', 'm7b5', 'dim7', 'm6']);
 const QUALITY_NUDGE = {
   //        saturation, lightness, accent (0..1: how much the extra note tints one band)
   '7':  [+0.05, -0.02, 0.35],
@@ -29,6 +29,10 @@ const QUALITY_NUDGE = {
   sus2: [-0.15, +0.03, 0.25],
   sus4: [-0.15, +0.00, 0.25],
   dim:  [-0.10, -0.06, 0.25],
+  m7b5: [-0.10, -0.04, 0.35],
+  dim7: [-0.12, -0.06, 0.35],
+  6:    [-0.08, +0.04, 0.35],
+  m6:   [-0.05, +0.02, 0.35],
 };
 const hsl = (h, s, l) => { // h 0..1 → [r,g,b] 0..1
   h = ((h % 1) + 1) % 1;
