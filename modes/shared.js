@@ -69,15 +69,27 @@ export const colours = {
   step(dt, f) {
     this.time += dt;
     let target = null;
+    this.quick = Math.max(0, (this.quick || 0) - dt);
     if (f.chordRoot >= 0) {
-      target = chordPalette(f.chordNotes, f.chordQuality); this.lastChordT = this.time;
-      this.root = f.chordRoot; this.minor = MINOR.has(f.chordQuality);
+      this.lastChordT = this.time;
+      const minor = MINOR.has(f.chordQuality);
+      if (f.chordRoot !== this.root || minor !== this.minor) {
+        // a new root or major/minor must last a moment before the colours follow: the chord
+        // name often flips for a few frames, and following every flip made the colours twitch
+        if (f.chordRoot !== this.candRoot || minor !== this.candMinor) { this.candRoot = f.chordRoot; this.candMinor = minor; this.candT = 0; }
+        this.candT += dt;
+        if (this.candT >= 0.1 || f.onset) { this.root = f.chordRoot; this.minor = minor; this.quick = 0.3; }
+      } else this.candRoot = -1;
+      if (f.chordRoot === this.root && minor === this.minor) target = chordPalette(f.chordNotes, f.chordQuality);
     } else if (f.hasPitch && this.time - this.lastChordT > 0.6) {
       target = chordPalette([f.pitchClass], 'note');
+      if (f.pitchClass !== this.root) this.quick = 0.3;
       this.root = f.pitchClass; this.minor = false;
     }
     if (!target) return;
-    const e = 1 - Math.exp(-dt / (0.04 + 0.1 * settings.smooth)); // crossfade in ~0.1 s
+    // A new root or major/minor: crossfade in ~0.1 s. The same chord heard under another name
+    // (E7 / Em7 / Esus4 flickering): drift there slowly, so the colours don't twitch.
+    const e = 1 - Math.exp(-dt / (this.quick > 0 ? 0.04 + 0.1 * settings.smooth : 0.5 + 0.7 * settings.smooth));
     for (let i = 0; i < 4; i++) for (let j = 0; j < 3; j++) this.pal[i][j] += (target[i][j] - this.pal[i][j]) * e;
   },
 };
