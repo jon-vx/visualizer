@@ -6,6 +6,8 @@
 import mandelbrot from './mandelbrot.js';
 import ink from './ink.js';
 import constellation from './constellation.js';
+import space from './space.js';
+import graph from './graph.js';
 import ring from './ring.js';
 
-export const MODES = { mandelbrot, ink, constellation, ring };
+export const MODES = { mandelbrot, ink, constellation, space, graph, ring };
