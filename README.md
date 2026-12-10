@@ -24,13 +24,14 @@ Open http://localhost:8000, click **☰** (top right), pick your input, press **
 
 - **Mandelbrot**: zooms into the Mandelbrot set. Play faster = zoom faster, strum = flash, chord = colours.
 - **Ink (jazz ballad)**: ink in water. Every note has its own colour and its own place on a ring. A new note lands as a bright drop with a ripple, then blooms into ink; a held note keeps a small light on. Tense chords churn the water and cool the light. When the tension resolves, it settles and warms. Smoothing = how long the ink lingers, punch = how big each drop is.
+- **Constellation (jazz ballad)**: goes with Ink. Same notes and colours, but shows the harmony itself: a sky of stars where each star is a note. Chords join up into lines and glowing triangles (pointing up = major, down = minor), clashing notes pull a thin thread tight, and the view glides across the sky as the tune changes key. Smoothing = how slowly the view glides, punch = how big each flare is.
 - **Test ring**: a circle that grows with volume. Quick check that sound is getting in.
 
 ## Code
 
 - `features.js`: turns the sound into values every frame (volume, attacks, speed, pitch, tone, chord). The full list is at the top of the file.
 - `modes/`: one file per mode. To add one, copy `modes/ring.js` and add it to `modes/index.js`.
-- `modes/harmony.js`: used by Ink. Note colours, which notes are sounding, how tense they are.
+- `modes/harmony.js`: shared by Ink and Constellation. Note colours, which notes are sounding, how tense they are.
 - `main.js`, `menu.js`, `input.js`, `style.css`: the page itself.
 - `test/`: run `node test/features.test.mjs` and `node test/chords.test.mjs`. No browser needed.
 

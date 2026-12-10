@@ -5,6 +5,7 @@
 // To add one: make a file here, import it, add it to the list.
 import mandelbrot from './mandelbrot.js';
 import ink from './ink.js';
+import constellation from './constellation.js';
 import ring from './ring.js';
 
-export const MODES = { mandelbrot, ink, ring };
+export const MODES = { mandelbrot, ink, constellation, ring };
