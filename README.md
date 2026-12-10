@@ -37,6 +37,22 @@ Open http://localhost:8000, click **☰** (top right), pick your input, press **
 - `main.js`, `menu.js`, `input.js`, `style.css`: the page itself.
 - `test/`: run `node test/features.test.mjs` and `node test/chords.test.mjs`. No browser needed.
 
+## Testing chords on real recordings
+
+`node test/guitarset.test.mjs` scores the chord detector on [GuitarSet](https://zenodo.org/records/3371780): 180 chord-only takes of acoustic guitar with the chords written down (CC BY 4.0). Get the data once (about 720 MB, not kept in git):
+
+```
+mkdir -p test/recordings/guitarset && cd test/recordings/guitarset
+curl -LO https://zenodo.org/records/3371780/files/annotation.zip
+curl -LO https://zenodo.org/records/3371780/files/audio_mono-pickup_mix.zip
+unzip annotation.zip -d annotation
+unzip audio_mono-pickup_mix.zip '*_comp_mix.wav' -d audio
+```
+
+- `node test/notes.test.mjs` scores the separate notes (the `notes` value the jazz modes draw from): how often they are right and how fast a new note shows up. For the solo takes too: `unzip audio_mono-pickup_mix.zip '*Jazz*_solo_mix.wav' -d audio`.
+- Default is the jazz and bossa nova takes. Pass part of a file name to pick others: `node test/guitarset.test.mjs Rock`, or `.` for all.
+- Check `node test/chords.test.mjs` too after changing the detector, so one doesn't get better at the cost of the other.
+
 ## Tips
 
 - Turn off reverb and delay on the amp. They smear the attacks.

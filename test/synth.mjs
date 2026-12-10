@@ -39,6 +39,7 @@ export function run(Features, sig, onFrame, sr = SR, opts = null) {
   signal = sig; pos = 0;
   const feat = new Features({ ...ctx, sampleRate: sr }, { connect(){} });
   if (opts) Object.assign(feat.chordOpts, opts);
+  if (run.noteOpts) Object.assign(feat.noteOpts, run.noteOpts);
   let tMs = 0; const fps = 60, step = sr / fps;
   while (pos + step < sig.length) { pos += Math.round(step); tMs += 1000 / fps; onFrame(feat.update(tMs), tMs / 1000); }
 }

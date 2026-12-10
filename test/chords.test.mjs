@@ -173,7 +173,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const { sr, samples } = readWav(file);
   const segs = segments(samples, sr);
   console.log(`${file.split('/').pop()}: ${(samples.length / sr).toFixed(1)} s, ${segs.length} segments (expected ${order.length})`);
-  const m = metrics(samples, sr, segs, order);
+  const m = metrics(samples, sr, segs, order, process.env.OPTS ? JSON.parse(process.env.OPTS) : null);
   const r = Math.round;
   m.hits.forEach((h, k) => {
     const top = Object.entries(h.said).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([c, n]) => `${c} ${r(100 * n / h.frames)}%`).join(', ');
