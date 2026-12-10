@@ -78,6 +78,11 @@ export function initialFeatures() {
     chordNotes: [],     //       note numbers 0..11 in the chord, root first
     bass: 0,            //       lowest strong note right now (MIDI, 0 = none)
     chordConfidence: 0, // 0..1
+
+    // ── notes (which note names are really sounding; quick and strict: for drawing) ──
+    notes: new Float32Array(12),    // 0..1 per note name C..B: how strongly it is sounding (vs the strongest)
+    noteOn: new Uint8Array(12),     //      1 only on the frame a note name starts sounding
+    noteMidi: new Float32Array(12), //      the pitch of each sounding note name (MIDI number)
   };
 }
 
@@ -200,6 +205,30 @@ export class Features {
     };
     this.frameChroma = new Float32Array(12);
     this.peaks = new Array(400);
+    // note detection
+    this.noteOpts = {
+      minWindow: 2048,   // shortest stretch of audio (samples) a reading uses right after an attack
+      maxWindow: 8192,   // longest
+      range: 45,         // dB below the loudest peak that still counts
+      floorDb: -78,      // peaks quieter than this never count
+      tol: 0.022,        // how far (as a ratio) an overtone may sit from where it should
+      comp: 0.5,         // loudness compression when adding overtones up (1 = by amplitude)
+      tilt: 0.4,         // higher overtones count less: weight = 1 / number ^ tilt
+      fill: 0.4,         // how much a note is marked down for missing some of its first 4 overtones
+      smooth: 1.4,       // an overtone this much above both neighbours is partly another note
+      rel: 0.3,          // a note must be this strong vs the strongest to count
+      attackRel: 0.3, attackTime: 0.06, // ...and this strong during the first moment of an attack (pick noise)
+      span: 1.5, take: 0.7, tolBins: 0,
+      clear: 2.2,        // a peak must stand this many times above the average around it
+      lone: 0.4,         // weight for a note with only one overtone found
+      maxNotes: 6,
+      hold: 0.09,        // seconds a note stays after it was last heard
+      confirm: 2,        // readings in a row before a note with no attack counts
+    };
+    this.nmag = new Float32Array(this.slow.fftSize / 2); this.ncum = new Float32Array(this.slow.fftSize / 2);
+    this.npk = []; this.nSeen = new Float32Array(12).fill(-10); this.nRun = new Uint8Array(12);
+    this.nStrength = new Float32Array(12); this.nMidi = new Float32Array(12);
+    this.nIdx = new Int16Array(12); this.nAmp = new Float32Array(12);
     this.singleShare = 0; this.singleAvg = 0;
     this.acc = new Float32Array(12);     // notes collected over the current strum
     this.bassAcc = new Float32Array(12); this.bassFrames = 0; // which note has been the bass lately
@@ -368,6 +397,7 @@ export class Features {
     }
 
     // ── harmony (every frame; chordOpts.every to thin it out) ──
+    this.updateNotes(dt, t);
     if (this.frame % this.chordOpts.every === 0) this.updateHarmony(dt * this.chordOpts.every, t);
 
     return f;
@@ -405,6 +435,106 @@ export class Features {
     const denom = a - 2 * b + c;
     const shift = denom ? (a - c) / (2 * denom) : 0;
     return { hz: sr / (pick + shift), clarity: clamp01(b) };
+  }
+
+  // ── notes ──
+  // Finds the separate notes in the sound. Each string that is sounding makes a row of evenly
+  // spaced overtones. Look for the note whose overtones add up strongest, take those overtones
+  // out of the picture, and look again, until nothing clear is left.
+  updateNotes(dt, t) {
+    const f = this.f, o = this.noteOpts, N = this.fft.n, x = this.slowTime, re = this.re, im = this.im, sr = this.sr;
+    f.noteOn.fill(0);
+    const S = this.nStrength; S.fill(0);
+    this.slow.getFloatTimeDomainData(x);
+    if (f.playing) {
+      // right after an attack only look at the newest audio, so the new note isn't drowned by the old
+      const since = Math.round((t - this.lastOnset) * sr);
+      const L = Math.min(N, o.maxWindow, Math.max(o.minWindow, since));
+      const off = N - L, k = (2 * Math.PI) / (L - 1);
+      for (let i = 0; i < L; i++) re[i] = x[off + i] * (0.5 - 0.5 * Math.cos(k * i)); // Hann
+      re.fill(0, L); im.fill(0);
+      this.fft.forward(re, im);
+      const mag = this.nmag, binHz = sr / N, norm = 4 / L; // a sine of amplitude 1 reads 1
+      const i1 = Math.min(mag.length - 2, Math.floor(5000 / binHz)), i0 = Math.ceil(65 / binHz);
+      let top = 0;
+      for (let i = i0 - 1; i <= i1 + 1; i++) { mag[i] = Math.hypot(re[i], im[i]) * norm; if (mag[i] > top) top = mag[i]; }
+      const floor = Math.max(top * 10 ** (-o.range / 20), 10 ** (o.floorDb / 20));
+      // a real overtone stands well clear of what's around it; pick noise and window ripple don't.
+      // W = how wide one pure tone looks in this window
+      const W = Math.ceil((2 * N) / L), span = Math.max(2, Math.round(o.span * W)), cum = this.ncum;
+      cum[i0 - 1] = 0;
+      for (let i = i0; i <= i1 + 1; i++) cum[i] = cum[i - 1] + mag[i];
+      // every real peak: [hz, amplitude]
+      const pk = this.npk; pk.length = 0;
+      for (let i = i0; i <= i1; i++) {
+        const b = mag[i];
+        if (b < floor || !(b > mag[i - 1] && b >= mag[i + 1])) continue;
+        const lo = Math.max(i0, i - span), hi = Math.min(i1, i + span);
+        if (b * (hi - lo + 1) < o.clear * (cum[hi] - cum[lo - 1])) continue;
+        const a = mag[i - 1], c = mag[i + 1], den = a - 2 * b + c, p = den ? (0.5 * (a - c)) / den : 0;
+        pk.push([(i + p) * binHz, b - 0.25 * (a - c) * p]);
+      }
+      const tolHz = (o.tolBins * sr) / L; // low notes: the window can't place a peak finer than this
+      // index of the strongest peak within tol of hz (-1 if none); peaks are sorted by hz
+      const near = hz => {
+        let lo = 0, hi = pk.length - 1; const w = Math.max(hz * o.tol, tolHz), a = hz - w, b = hz + w;
+        while (lo < hi) { const m = (lo + hi) >> 1; if (pk[m][0] < a) lo = m + 1; else hi = m; }
+        let best = -1;
+        for (let j = lo; j < pk.length && pk[j][0] <= b; j++) if (pk[j][0] >= a && (best < 0 || pk[j][1] > pk[best][1])) best = j;
+        return best;
+      };
+      const H = 10, idx = this.nIdx, amp = this.nAmp, fresh = since < o.attackTime * sr; // still in the pick noise
+      let first = 0;
+      for (let round = 0; round < o.maxNotes && pk.length; round++) {
+        let bestS = 0, bestM = 0, bestF = 0;
+        for (let m = MIDI_LOW - 2; m <= MIDI_HIGH; m++) {
+          const nom = 440 * 2 ** ((m - 69) / 12);
+          // where the note really sits: its own peak, or half its 2nd overtone if the bottom is missing
+          let j = near(nom), f0 = j >= 0 && pk[j][1] > 0 ? pk[j][0] : 0;
+          if (!f0) { j = near(2 * nom); if (j < 0 || pk[j][1] <= 0) continue; f0 = pk[j][0] / 2; }
+          let sum = 0, have = 0, low = 0;
+          for (let h = 1; h <= H && h * f0 < 5000; h++) {
+            const q = near(h * f0); if (q < 0 || pk[q][1] <= 0) continue;
+            sum += pk[q][1] ** o.comp / h ** o.tilt; have++;
+            if (h <= 4) low++;
+          }
+          // a real string shows most of its first overtones; a note an octave too low shows every other one
+          const want = Math.min(4, Math.floor(5000 / f0));
+          const s = sum * (low / want) ** o.fill * (have > 1 || f0 > 900 ? 1 : o.lone);
+          if (s > bestS) { bestS = s; bestM = m; bestF = f0; }
+        }
+        if (!bestS) break;
+        if (!round) first = bestS; else if (bestS < first * (fresh ? o.attackRel : o.rel)) break;
+        const pc = ((bestM % 12) + 12) % 12, rel = bestS / first;
+        if (rel > S[pc]) { S[pc] = rel; this.nMidi[pc] = bestM; }
+        // take this note's overtones out. An overtone that sticks out above both its neighbours
+        // is partly another note (e.g. a G sitting on a C's 3rd overtone): leave the extra in.
+        for (let h = 1; h <= H + 1; h++) { idx[h] = h * bestF < 5000 ? near(h * bestF) : -1; amp[h] = idx[h] >= 0 ? pk[idx[h]][1] : 0; }
+        for (let h = 1; h <= H; h++) {
+          if (idx[h] < 0) continue;
+          const expect = h === 1 ? amp[1] : Math.min(amp[h], Math.max(amp[h - 1], amp[h + 1]) * o.smooth);
+          pk[idx[h]][1] = Math.max(0, pk[idx[h]][1] - expect * o.take);
+        }
+      }
+    }
+    // steady it: a note counts at once after an attack, otherwise after a couple of readings
+    // in a row; it stays for a moment after it was last heard
+    const afterAttack = t - this.lastOnset < 0.15;
+    for (let pc = 0; pc < 12; pc++) {
+      const was = f.notes[pc] > 0;
+      if (S[pc] > 0) {
+        this.nRun[pc] = Math.min(250, this.nRun[pc] + 1);
+        if (was || afterAttack || this.nRun[pc] >= o.confirm) {
+          this.nSeen[pc] = t;
+          f.notes[pc] = was ? follow(f.notes[pc], S[pc], 0.03, 0.12, dt) : S[pc];
+          f.noteMidi[pc] = this.nMidi[pc];
+          if (!was) f.noteOn[pc] = 1;
+        }
+      } else {
+        this.nRun[pc] = 0;
+        if (was && t - this.nSeen[pc] > o.hold) { f.notes[pc] = 0; f.noteMidi[pc] = 0; }
+      }
+    }
   }
 
   // ── harmony ──
@@ -564,5 +694,5 @@ export const FEATURE_GROUPS = [
   ['Speed', [['speed', 'bar'], ['notesPerSec', 'num'], ['tempo', 'bpm'], ['regularity', 'bar']]],
   ['Pitch', [['note', 'text'], ['pitch', 'bar'], ['pitchHz', 'hz'], ['cents', 'cents'], ['clarity', 'bar'], ['vibrato', 'bar']]],
   ['Timbre', [['brightness', 'bar'], ['warmth', 'bar'], ['noisiness', 'bar'], ['low', 'bar'], ['mid', 'bar'], ['high', 'bar']]],
-  ['Harmony', [['chord', 'text'], ['chordQuality', 'text'], ['chordConfidence', 'bar'], ['notesCount', 'int'], ['chroma', 'chroma']]],
+  ['Harmony', [['chord', 'text'], ['chordQuality', 'text'], ['chordConfidence', 'bar'], ['notesCount', 'int'], ['chroma', 'chroma'], ['notes', 'chroma']]],
 ];
