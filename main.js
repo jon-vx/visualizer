@@ -3,7 +3,7 @@ import { initialFeatures } from './features.js';
 import { MODES } from './modes/index.js';
 import { settings, colours, chordPalette } from './modes/shared.js';
 import { harmony } from './modes/harmony.js';
-import { $, panel, setMsg, showFeatures, showLevel } from './menu.js';
+import { $, panel, setMsg, showFeatures, showLevel, paintRanges } from './menu.js';
 import { input, initInput } from './input.js';
 
 // handy in the browser console for poking at modes
@@ -66,10 +66,11 @@ function frameLoop(now) {
   frameMs += ((now - lastFrame) - frameMs) * 0.05; lastFrame = now;
   if (!panel.hidden && input.feat) {
     showLevel(f, now);
-    if (++uiFrame % 3 === 0) showFeatures(f);           // menu text doesn't need 60 fps
-    if (uiFrame % 15 === 0) $('latFrame').textContent = `${frameMs.toFixed(1)} ms (${Math.round(1000 / frameMs)} fps)` + (current.q ? ` · detail ${current.q.toFixed(1)}×` : '');
+    if (++uiFrame % 3 === 0 && $('diag').open) showFeatures(f); // menu text doesn't need 60 fps
+    if (uiFrame % 15 === 0 && $('diag').open) $('latFrame').textContent = `${frameMs.toFixed(1)} ms (${Math.round(1000 / frameMs)} fps)` + (current.q ? ` · detail ${current.q.toFixed(1)}×` : '');
   }
 }
 requestAnimationFrame(frameLoop);
 
 initInput();
+paintRanges();

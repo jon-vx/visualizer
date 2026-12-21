@@ -1,4 +1,5 @@
 // synthetic guitar + mock AnalyserNode for testing features.js in node
+import { ROOM_HIGHPASS_HZ } from '../features.js';
 export const SR = 48000;
 let signal = new Float32Array(0), pos = 0;
 function fft(re, im) { const n = re.length;
@@ -35,13 +36,59 @@ export function makeSignals() {
   return { s1, s2, s3, s4, s5 };
 }
 export const truth = { s1: [0.1,1.1,2.1,3.1], s2: [0.1,0.6,1.1,1.6,2.1,2.6,3.1], s3: [0.1], s4: Array.from({length:22},(_,k)=>0.1+k*0.125), s5: Array.from({length:8},(_,k)=>0.1+k*0.33) };
+// What a laptop mic a step away from the guitar hears, instead of a pickup: 20 dB quieter,
+// thin bass, a bit of room echo, fan noise, mains hum and a fan whine.
+//   MIC=1 node test/guitarset.test.mjs     (works for every test that uses run)
+//   MIC=-55 sets the noise level in dBFS (default -65, a quiet room; -55 is a loud fan. The guitar peaks around -25)
+// The take then starts with 3 s of just the room, and room mode is on (ROOM=0 to switch it off,
+// ROOM=1 to try room mode on the clean recording).
+export function laptopMic(x, sr, noiseDb = -65) {
+  const n = x.length, y = new Float32Array(n);
+  let s = 7; const rnd = () => ((s = (s * 16807) % 2147483647) / 2147483647) * 2 - 1;
+  // room: a handful of echoes over 150 ms
+  const taps = [];
+  for (let k = 0; k < 24; k++) { const d = 0.004 + 0.15 * ((k + 1) / 24) ** 1.5; taps.push([Math.round(d * sr), 0.5 * Math.exp(-d / 0.05) * (rnd() > 0 ? 1 : -1)]); }
+  for (let i = 0; i < n; i++) { let v = x[i]; for (const [d, g] of taps) if (i >= d) v += g * x[i - d]; y[i] = v * 0.1; }
+  // the room's noise, as loud as noiseDb: hiss with more lows than highs, a little mains hum, a fan whine at 1130 Hz
+  const g = 10 ** (noiseDb / 20); let b0 = 0, b1 = 0;
+  for (let i = 0; i < n; i++) {
+    const w = rnd(), t = i / sr;
+    b0 = 0.99 * b0 + 0.1 * w; b1 = 0.9 * b1 + 0.3 * w;
+    y[i] += g * (0.8 * b0 + 0.8 * b1 + 0.6 * w)
+      + g * 0.3 * (Math.sin(2 * Math.PI * 60 * t) + 0.5 * Math.sin(2 * Math.PI * 120 * t) + 0.3 * Math.sin(2 * Math.PI * 180 * t))
+      + g * 0.4 * Math.sin(2 * Math.PI * 1130 * t);
+  }
+  // the mic's thin bass (guitar and room noise alike): two gentle high-passes at 150 Hz
+  const a = Math.exp((-2 * Math.PI * 150) / sr);
+  for (let pass = 0; pass < 2; pass++) { let lp = 0; for (let i = 0; i < n; i++) { lp = a * lp + (1 - a) * y[i]; y[i] -= lp; } }
+  // the mic's own hiss
+  for (let i = 0; i < n; i++) y[i] += g * 0.3 * rnd();
+  return y;
+}
+const MIC = typeof process !== 'undefined' && process.env.MIC ? (+process.env.MIC < 0 ? +process.env.MIC : -65) : 0;
+// what room mode's rumble filter does in the browser (two high-pass filters), done to a whole signal
+function highpass(x, sr, hz) {
+  const w = (2 * Math.PI * hz) / sr, c = Math.cos(w), al = Math.sin(w) / (2 * Math.SQRT1_2), a0 = 1 + al;
+  const b0 = (1 + c) / 2 / a0, b1 = -(1 + c) / a0, a1 = (-2 * c) / a0, a2 = (1 - al) / a0, y = Float32Array.from(x);
+  for (let pass = 0; pass < 2; pass++) {
+    let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+    for (let i = 0; i < y.length; i++) { const v = b0 * y[i] + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2; x2 = x1; x1 = y[i]; y2 = y1; y1 = v; y[i] = v; }
+  }
+  return y;
+}
+const ROOM = typeof process !== 'undefined' && process.env.ROOM ? +process.env.ROOM : MIC ? 1 : 0;
 export function run(Features, sig, onFrame, sr = SR, opts = null) {
+  const lead = MIC ? 3 : 0; // seconds of room noise before the take
+  if (MIC) { const x = new Float32Array(sig.length + lead * sr); x.set(sig, lead * sr); sig = laptopMic(x, sr, MIC); }
+  if (ROOM) sig = highpass(sig, sr, ROOM_HIGHPASS_HZ);
   signal = sig; pos = 0;
-  const feat = new Features({ ...ctx, sampleRate: sr }, { connect(){} });
+  const feat = new Features({ ...ctx, sampleRate: sr }, { connect(){} }, { room: !!ROOM });
   if (opts) Object.assign(feat.chordOpts, opts);
   if (run.noteOpts) Object.assign(feat.noteOpts, run.noteOpts);
+  if (typeof process !== 'undefined' && process.env.ROPTS) Object.assign(feat.roomOpts, JSON.parse(process.env.ROPTS)); // try room settings
+  if (typeof process !== 'undefined' && process.env.NOPTS) Object.assign(feat.noteOpts, JSON.parse(process.env.NOPTS));
   let tMs = 0; const fps = 60, step = sr / fps;
-  while (pos + step < sig.length) { pos += Math.round(step); tMs += 1000 / fps; onFrame(feat.update(tMs), tMs / 1000); }
+  while (pos + step < sig.length) { pos += Math.round(step); tMs += 1000 / fps; const f = feat.update(tMs); if (tMs >= lead * 1000) onFrame(f, tMs / 1000 - lead); }
 }
 // score detected onset times against truth
 export function score(on, tr) {

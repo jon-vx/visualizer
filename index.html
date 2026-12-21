@@ -9,44 +9,97 @@
 </head>
 <body>
 
-<button id="toggle" title="audio settings (Esc)">&#9776;</button>
+<button id="toggle" aria-label="Settings" aria-controls="panel" aria-expanded="true" title="Settings (Esc)">
+  <svg class="i-open" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
+  <svg class="i-close" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg>
+</button>
 
-<div id="panel">
-  <h2>Mode</h2>
-  <select id="mode"></select>
-  <label class="slider">smoothing <input type="range" id="smooth" min="0" max="1" step="0.05" value="0.6"> <span id="smoothVal">0.6</span></label>
-  <label class="slider">punch <input type="range" id="punch" min="0" max="1" step="0.05" value="0.6"> <span id="punchVal">0.6</span></label>
+<aside id="panel" aria-label="Settings">
+  <header class="top">
+    <span id="status" data-state="idle">Idle</span>
+  </header>
 
-  <h2>Input</h2>
-  <select id="devices"><option value="">press start to list inputs</option></select>
-  <div class="btns">
-    <button class="b" id="start">start</button>
-    <button class="b" id="stop">stop</button>
-  </div>
-  <p id="msg"></p>
+  <section aria-labelledby="h-visual">
+    <h2 id="h-visual">Visual</h2>
+    <select id="mode" aria-label="Mode"></select>
+    <div class="slider">
+      <label for="smooth">Smoothing</label>
+      <input type="range" id="smooth" min="0" max="1" step="0.05" value="0.6">
+      <output id="smoothVal" for="smooth">0.6</output>
+    </div>
+    <div class="slider">
+      <label for="punch">Punch</label>
+      <input type="range" id="punch" min="0" max="1" step="0.05" value="0.6">
+      <output id="punchVal" for="punch">0.6</output>
+    </div>
+  </section>
 
-  <h2>Device</h2>
-  <div class="rows">
-    <div class="k">name</div><div class="v" id="dev">-</div>
-    <div class="k">sample rate</div><div class="v" id="sr">-</div>
-    <div class="k">channels</div><div class="v" id="ch">-</div>
-    <div class="k">processing</div><div class="v" id="proc">-</div>
-    <div class="k">status</div><div class="v" id="status">idle</div>
-  </div>
+  <section aria-labelledby="h-input">
+    <h2 id="h-input">Guitar</h2>
+    <div class="row">
+      <select id="devices" aria-label="Input device"><option value="">Press Start to list inputs</option></select>
+      <button class="b primary" id="start">Start</button>
+      <button class="b" id="stop">Stop</button>
+    </div>
+    <div class="level" aria-hidden="true">
+      <div class="meter"><div class="bar" id="bar"></div><div class="peak" id="peakMark"></div></div>
+      <span id="clip">CLIP</span>
+    </div>
+    <label class="check" title="For a laptop mic or any mic in a room, instead of a pickup: ignores the room's background noise and boosts a quiet input. Stay quiet for 2 s after start so it can learn the room.">
+      <input type="checkbox" id="room" role="switch"> <span>Room mic <small>laptop or room mic, not a pickup</small></span>
+    </label>
+    <p id="msg" role="status"></p>
+  </section>
 
-  <h2>Level <span id="clip">CLIP</span></h2>
-  <div class="meter"><div class="bar" id="bar"></div><div class="peak" id="peakMark"></div></div>
+  <section aria-labelledby="h-track">
+    <h2 id="h-track">Track</h2>
+    <div class="row">
+      <button class="b" id="trackOpen">Open file…</button>
+      <input type="file" id="trackFile" accept="audio/*" hidden>
+      <div id="trackName">or drop one anywhere</div>
+    </div>
+    <div class="transport">
+      <button class="b icon" id="trackPlay" aria-label="Play" disabled>
+        <svg class="i-play" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 2.8v10.4L13 8z"/></svg>
+        <svg class="i-pause" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 3h3v10H4zM9 3h3v10H9z"/></svg>
+      </button>
+      <input type="range" id="trackPos" min="0" max="0" step="any" value="0" aria-label="Position" disabled>
+      <span id="trackTime">-:-- / -:--</span>
+    </div>
+    <div class="slider">
+      <label for="trackVol">Volume</label>
+      <input type="range" id="trackVol" min="0" max="1" step="0.05" value="0.8">
+      <span></span>
+    </div>
+    <label class="check" title="On: the visuals follow the track (and the guitar too, if it's on). Off: the track only plays, and the visuals follow the guitar alone.">
+      <input type="checkbox" id="react" role="switch" checked> <span>Visuals follow the track</span>
+    </label>
+  </section>
 
-  <div id="feats"></div>
+  <details id="diag">
+    <summary>Diagnostics</summary>
+    <h3>Device</h3>
+    <div class="rows">
+      <div class="k">name</div><div class="v" id="dev">-</div>
+      <div class="k">sample rate</div><div class="v" id="sr">-</div>
+      <div class="k">channels</div><div class="v" id="ch">-</div>
+      <div class="k">processing</div><div class="v" id="proc">-</div>
+    </div>
+    <h3>Latency</h3>
+    <div class="rows">
+      <div class="k">input buffer</div><div class="v" id="latIn">-</div>
+      <div class="k">audio context</div><div class="v" id="latCtx">-</div>
+      <div class="k">analysis window</div><div class="v" id="latWin">-</div>
+      <div class="k">frame</div><div class="v" id="latFrame">-</div>
+    </div>
+    <div id="feats"></div>
+  </details>
 
-  <h2>Latency</h2>
-  <div class="rows">
-    <div class="k">input buffer</div><div class="v" id="latIn">-</div>
-    <div class="k">audio context</div><div class="v" id="latCtx">-</div>
-    <div class="k">analysis window</div><div class="v" id="latWin">-</div>
-    <div class="k">frame</div><div class="v" id="latFrame">-</div>
-  </div>
-</div>
+  <footer class="keys">
+    <span><kbd>Esc</kbd> menu</span>
+    <span><kbd>Space</kbd> play / pause</span>
+  </footer>
+</aside>
 
 <script type="module" src="./main.js"></script>
 </body>

@@ -18,6 +18,9 @@ const median = a => {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 };
 
+// room mode cuts everything below this, twice over (the tests do the same to their audio)
+export const ROOM_HIGHPASS_HZ = 70;
+
 // lowest and highest notes on a standard guitar (E2 .. E6), as MIDI numbers
 const MIDI_LOW = 40, MIDI_HIGH = 88;
 
@@ -31,6 +34,8 @@ export function initialFeatures() {
     clipping: false,    //       input is distorting, turn it down
     intensity: 0,       // 0..1  how hard you've been playing over the last few seconds
     playing: false,     //       above the noise gate
+    boost: 0,           // dB    added to a quiet input (a laptop mic) to bring it up to normal level
+    noiseDb: -180,      // dBFS  the room's background noise as it comes in (-180 = none heard)
 
     // ── attack (the start of each note or strum) ──
     onset: false,       //       true only on the frame a new note/strum starts
@@ -68,6 +73,8 @@ export function initialFeatures() {
     low: 0,             // 0..1  share of energy below 250 Hz
     mid: 0,             // 0..1  share 250 Hz – 2 kHz
     high: 0,            // 0..1  share above 2 kHz
+    spectrum: null,     // dB    fast spectrum, read-only, refreshed in place (null while stopped)
+    binHz: 0,           // Hz    spacing of the spectrum bins
 
     // ── harmony ──
     chroma: new Float32Array(12), // 0..1 per note name C..B: which notes are ringing
@@ -149,11 +156,40 @@ export class Features {
   /**
    * @param {AudioContext} ctx
    * @param {AudioNode} source  e.g. ctx.createMediaStreamSource(stream)
+   * @param {{room?: boolean}} [opts]  room: true for a mic in a room instead of a pickup (see roomOpts)
    */
-  constructor(ctx, source) {
+  constructor(ctx, source, opts = {}) {
     this.sr = ctx.sampleRate;
     this.gateDb = -50;      // below this counts as silence
     this.sensitivity = 1;   // raise to catch softer attacks, lower if it double-triggers
+    // Room mode: for a mic in a room (a laptop mic) instead of a pickup. Cuts the rumble below
+    // the guitar, learns the room's background noise and ignores it, and boosts a quiet input.
+    // Off = nothing below is used.
+    this.room = !!opts.room;
+    this.roomOpts = {
+      // the room: a level that holds within ±band dB for `steady` seconds, with no sudden
+      // rise of `jump` dB in the last `calm` seconds, is background noise and not the guitar
+      steady: 1, band: 2, jump: 3, calm: 2,
+      startup: 1.5,      // seconds after start taken as the room (the menu asks you to stay quiet for 2)
+      gateAbove: 6,      // dB above the room noise before anything counts as playing
+      fade: 12,          // dB above the room noise over which `volume` fades in
+      binAbove: 6,       // dB above the room noise in one frequency before that frequency counts
+      chordAbove: 3,     // the same, for a peak to count toward the chord
+      minBins: 24,       // an attack must show in about this many frequencies (of ~340) to count in full
+      learn: 0.5,        // seconds the noise picture is averaged over
+      // the boost: brings the loudest playing up to where a pickup's is
+      target: -18,       // dBFS for the loudest peaks
+      maxBoost: 24,      // dB
+      after: 1,          // seconds of playing heard before the boost comes in
+      boostRate: 12,     // dB per second the boost may rise (it drops at once)
+      relax: 0.2,        // dB per second the boost creeps back up while you play quieter than before...
+      relaxFast: 4, relaxOver: 12, // ...faster after one stray bang (a knock on the laptop) this many dB above your playing
+    };
+    this.boost = 0; this.loudDb = -180; this.recentDb = -180; this.soundFor = 0;
+    this.floorDb = -Infinity; // background noise level (dBFS, before the boost); -Infinity = not known
+    this.lvlSm = 0; this.lvlPrev = []; this.lastJump = -Infinity; this.startDb = [];
+    this.anchorDb = 0; this.anchorT = 0; this.quietFor = 0; this.quiet = false;
+    this.learned = false; this.slowLearned = false;
 
     // fast analyser: level, attacks, pitch, timbre (2048 = ~43 ms, enough for low E)
     this.fast = ctx.createAnalyser();
@@ -164,6 +200,13 @@ export class Features {
     this.slow = ctx.createAnalyser();
     this.slow.fftSize = 8192;
     this.slow.smoothingTimeConstant = 0;
+    if (this.room && ctx.createBiquadFilter) { // rumble and mains hum sit below the low E string (82 Hz)
+      for (let k = 0; k < 2; k++) {
+        const hp = ctx.createBiquadFilter();
+        hp.type = 'highpass'; hp.frequency.value = ROOM_HIGHPASS_HZ; hp.Q.value = -3; // -3 dB = no bump at the corner
+        source.connect(hp); source = hp;
+      }
+    }
     source.connect(this.fast);
     source.connect(this.slow);
 
@@ -174,6 +217,10 @@ export class Features {
     this.slowDb = new Float32Array(this.slow.frequencyBinCount);
     this.prevSlowDb = new Float32Array(this.slow.frequencyBinCount).fill(-200);
     this.slowTime = new Float32Array(this.slow.fftSize);
+    // the room noise in each frequency, learned while nobody plays
+    this.fastNoiseDb = new Float32Array(this.fast.frequencyBinCount).fill(-200); // average dB per bin of the fast spectrum
+    this.fastNoisePow = new Float32Array(this.fast.frequencyBinCount);           // the same as power
+    this.slowNoiseDb = new Float32Array(this.slow.frequencyBinCount).fill(-400); // average dB per bin of the chord spectrum
     this.fft = new FFT(this.slow.fftSize);
     this.re = new Float32Array(this.slow.fftSize); this.im = new Float32Array(this.slow.fftSize);
     this.nsdf = new Float32Array(this.fast.fftSize);
@@ -220,6 +267,7 @@ export class Features {
       attackRel: 0.3, attackTime: 0.06, // ...and this strong during the first moment of an attack (pick noise)
       span: 1.5, take: 0.7, tolBins: 0,
       clear: 2.2,        // a peak must stand this many times above the average around it
+      noise: 3,          // ...and this many times above the room noise at that frequency
       lone: 0.4,         // weight for a note with only one overtone found
       maxNotes: 6,
       hold: 0.09,        // seconds a note stays after it was last heard
@@ -236,6 +284,8 @@ export class Features {
     this.accFrames = 0; this.lastPlaying = -Infinity;
 
     this.f = initialFeatures();
+    this.f.spectrum = this.specDb;
+    this.f.binHz = this.sr / this.fast.fftSize;
     this.lastT = performance.now() / 1000;
     this.frame = 0;
     this.recentRms = [];    // [time, rms] for the last ~60 ms
@@ -268,11 +318,18 @@ export class Features {
     let pk = 0;
     for (let i = N - fresh; i < N; i++) { const a = Math.abs(buf[i]); if (a > pk) pk = a; }
 
-    f.volumeDb = toDb(rms);
+    const rawDb = toDb(rms);
+    if (this.room) this.hearRoom(rawDb, pk, dt, t);
+    const boost = this.boost, noise = this.floorDb + boost; // the room noise on the boosted scale
+    f.boost = boost;
+    f.noiseDb = isFinite(this.floorDb) ? this.floorDb : -180;
+    f.volumeDb = rawDb + boost;
     f.peak = pk;
     f.clipping = pk >= 0.99;
-    f.playing = f.volumeDb > this.gateDb;
-    const vol = clamp01((f.volumeDb + 60) / 54); // -60 dB → 0, -6 dB → 1
+    // room mode: nothing counts until the room is learned (you're asked to stay quiet for it)
+    f.playing = f.volumeDb > Math.max(this.gateDb, noise + this.roomOpts.gateAbove) && (!this.room || isFinite(this.floorDb));
+    let vol = clamp01((f.volumeDb + 60) / 54); // -60 dB → 0, -6 dB → 1
+    if (noise + 3 > -60) vol *= clamp01((f.volumeDb - noise - 3) / this.roomOpts.fade); // the hiss itself shows as 0
     f.volume = follow(f.volume, vol, 0.001, 0.25, dt);
     f.intensity = follow(f.intensity, vol, 1.5, 3, dt);
 
@@ -281,11 +338,24 @@ export class Features {
     let lflux = 0, lfluxN = 0;
     let flux = 0, hfFlux = 0, sumM = 0, sumFM = 0, sumLog = 0, nb = 0;
     let eTot = 0, eLow = 0, eMid = 0, eHigh = 0, eWarm = 0;
+    // learn the room noise in each frequency while nobody plays
+    if (this.quiet) {
+      const a = this.learned ? 1 - Math.exp(-dt / this.roomOpts.learn) : 1, nd = this.fastNoiseDb;
+      for (let i = 1; i < nd.length; i++) {
+        nd[i] += (Math.max(this.specDb[i], -200) - nd[i]) * a;
+        this.fastNoisePow[i] = 10 ** ((nd[i] + 2.5) / 10); // +2.5: the average of dB readings of noise sits that far under its power
+      }
+      this.learned = true;
+    }
+    const quietDb = -90 - boost, binAbove = 2.5 + this.roomOpts.binAbove, nDb = this.fastNoiseDb, nPow = this.fastNoisePow;
     for (let i = 1; i < this.specDb.length; i++) {
-      const m = 10 ** (this.specDb[i] / 20), hz = i * binHz;
+      const hz = i * binHz;
+      // what is left of this frequency once the room noise is taken out
+      let m = 10 ** (this.specDb[i] / 20);
+      if (nPow[i] > 0) m = Math.sqrt(Math.max(m * m - nPow[i], m * m * 0.01));
       // change in dB per bin (volume-independent); quiet bins are floored so noise doesn't count
-      const dbNow = Math.max(this.specDb[i], -90);
-      if (hz >= 60 && hz <= 8000) { const dd = dbNow - this.prevDb[i]; if (dd > 0) lflux += dd; lfluxN++; }
+      const dbNow = Math.max(this.specDb[i], quietDb, nDb[i] + binAbove);
+      if (hz >= 60 && hz <= 8000) { const dd = dbNow - this.prevDb[i]; if (dd > 0) lflux += dd; if (!this.learned || this.specDb[i] > nDb[i] + binAbove) lfluxN++; }
       this.prevDb[i] = dbNow;
       const d = m - this.prevMag[i];
       if (d > 0) { flux += d; if (hz > 2000) hfFlux += d; }
@@ -309,7 +379,10 @@ export class Features {
       f.high = k(f.high, eHigh / eTot);
     }
 
-    f.change = lfluxN ? lflux / lfluxN : 0; // average dB rise per frequency since last frame
+    // average dB rise per frequency since last frame. With room noise learned, only the
+    // frequencies that stand above it are averaged over (the rest can't show a rise)
+    if (this.learned) lfluxN = Math.max(lfluxN, this.roomOpts.minBins);
+    f.change = lfluxN ? lflux / lfluxN : 0;
 
     // ── attacks ──
     // compare against the loudest moment of the previous ~60 ms, so a note
@@ -403,6 +476,51 @@ export class Features {
     return f;
   }
 
+  // Room mode. Works out two things about the input, so a laptop mic can stand in for a pickup:
+  //  - the room: a level that holds steady, with nothing starting, is background noise (a fan,
+  //    hiss). Playing only counts once it is clearly above that. Needs a second or two of
+  //    nobody playing to find it (after start, or in any pause).
+  //  - the boost: how far the loudest playing is below where a pickup's would be.
+  hearRoom(rawDb, pk, dt, t) {
+    const o = this.roomOpts, x = this.time, N = x.length;
+    // level over ~20 ms (long enough to hold steady in mains hum)
+    let sum = 0;
+    for (let i = N - 1024; i < N; i++) sum += x[i] * x[i];
+    const p = sum / 1024 + 1e-20, prev = this.lvlPrev;
+    // anything starting? (a rise against the quietest of the last 3 frames; real playing does this, a fan doesn't)
+    if (prev.length && 10 * Math.log10(p / Math.min(...prev)) > o.jump) this.lastJump = t;
+    prev.push(p); if (prev.length > 3) prev.shift();
+    // ...smoothed over ~0.1 s: steady?
+    this.lvlSm = this.lvlSm > 0 ? this.lvlSm + (p - this.lvlSm) * (1 - Math.exp(-dt / 0.1)) : p;
+    const db = 10 * Math.log10(this.lvlSm);
+    // the first moments after start: you were asked to stay quiet, so the typical level then is the room
+    // (a real room wobbles and clicks too much for the steady rule below to be sure of it quickly)
+    if (this.t0 === undefined) this.t0 = t;
+    if (!isFinite(this.floorDb) && db > -140) {
+      this.startDb.push(db);
+      if (t - this.t0 > o.startup) { const s = this.startDb.sort((a, b) => a - b); this.floorDb = s[s.length >> 1]; }
+    }
+    if (Math.abs(db - this.anchorDb) > o.band) { this.anchorDb = db; this.anchorT = t; }
+    else if (t - this.anchorT > o.steady && t - this.lastJump > o.calm) this.floorDb = this.anchorDb;
+    if (db < this.floorDb - o.band) this.floorDb = db; // quieter than the room was thought to be
+    // nobody playing: the level has sat at the room's for a moment (and it isn't dead silence)
+    const atFloor = db > -140 && db < this.floorDb + 3 && rawDb < this.floorDb + 6;
+    this.quietFor = atFloor ? this.quietFor + dt : 0;
+    this.quiet = this.quietFor > 0.25;
+
+    // loudest playing lately: jumps up at once, creeps down while you play quieter
+    // (only once the room is known: otherwise the hiss itself would be boosted into "playing")
+    const pkDb = toDb(pk), sounding = isFinite(this.floorDb) && rawDb > Math.max(this.gateDb - o.maxBoost, this.floorDb + o.gateAbove);
+    if (sounding) {
+      this.soundFor += dt;
+      this.recentDb = Math.max(pkDb, this.recentDb - 3 * dt);
+      if (pkDb > this.loudDb) this.loudDb = pkDb;
+      else this.loudDb -= (this.loudDb > this.recentDb + o.relaxOver ? o.relaxFast : o.relax) * dt;
+    }
+    const want = this.soundFor > o.after ? Math.min(o.maxBoost, Math.max(0, o.target - this.loudDb)) : 0;
+    this.boost = want < this.boost ? want : Math.min(want, this.boost + o.boostRate * dt);
+  }
+
   /** McLeod pitch method on the fast buffer. Returns { hz, clarity }. */
   detectPitch() {
     const x = this.time, N = x.length, sr = this.sr, nsdf = this.nsdf;
@@ -458,7 +576,10 @@ export class Features {
       const i1 = Math.min(mag.length - 2, Math.floor(5000 / binHz)), i0 = Math.ceil(65 / binHz);
       let top = 0;
       for (let i = i0 - 1; i <= i1 + 1; i++) { mag[i] = Math.hypot(re[i], im[i]) * norm; if (mag[i] > top) top = mag[i]; }
-      const floor = Math.max(top * 10 ** (-o.range / 20), 10 ** (o.floorDb / 20));
+      const floor = Math.max(top * 10 ** (-o.range / 20), 10 ** ((o.floorDb - this.boost) / 20));
+      // room noise at a frequency, on this spectrum's scale (it was learned on the chord spectrum:
+      // a different window, the full length). A peak must stand `noise` times above it.
+      const nz = this.slowNoiseDb, nzK = this.slowLearned ? o.noise * o.noise * 1.231 * (16 / (N * N)) * (N / L) : 0;
       // a real overtone stands well clear of what's around it; pick noise and window ripple don't.
       // W = how wide one pure tone looks in this window
       const W = Math.ceil((2 * N) / L), span = Math.max(2, Math.round(o.span * W)), cum = this.ncum;
@@ -471,6 +592,11 @@ export class Features {
         if (b < floor || !(b > mag[i - 1] && b >= mag[i + 1])) continue;
         const lo = Math.max(i0, i - span), hi = Math.min(i1, i + span);
         if (b * (hi - lo + 1) < o.clear * (cum[hi] - cum[lo - 1])) continue;
+        if (nzK) { // a shorter window smears a hum over more bins: take the worst nearby
+          let worst = -400;
+          for (let j = Math.max(1, i - W); j <= i + W && j < nz.length; j++) if (nz[j] > worst) worst = nz[j];
+          if (b * b < nzK * 10 ** ((worst + 2.5) / 10)) continue;
+        }
         const a = mag[i - 1], c = mag[i + 1], den = a - 2 * b + c, p = den ? (0.5 * (a - c)) / den : 0;
         pk.push([(i + p) * binHz, b - 0.25 * (a - c) * p]);
       }
@@ -546,12 +672,14 @@ export class Features {
     const i0 = Math.ceil(60 / binHz), i1 = Math.min(db.length - 2, Math.floor(o.maxHz / binHz));
     let maxDb = -200;
     for (let i = i0; i <= i1; i++) if (db[i] > maxDb) maxDb = db[i];
+    const nz = this.slowNoiseDb, nzAbove = 2.5 + this.roomOpts.chordAbove;
     out.fill(0);
     // 1. every real peak: [hz, amp (0..1 vs loudest), midi note]
     const pk = this.peaks; let np = 0;
     for (let i = i0; i <= i1 && np < pk.length; i++) {
       const b = db[i];
       if (!(b > db[i - 1] && b >= db[i + 1] && b > maxDb - o.peakRange)) continue;
+      if (b < nz[i] + nzAbove) continue; // no louder than the room noise at this frequency
       // a peak that is dying away fast has stopped sounding: not part of the chord being played now
       if (o.dropDb && b < Math.max(prev[i - 1], prev[i], prev[i + 1]) - o.dropDb) continue;
       const a = db[i - 1], c = db[i + 1], den = a - 2 * b + c;
@@ -608,6 +736,12 @@ export class Features {
     const db = this.prevSlowDb; this.prevSlowDb = this.slowDb; this.slowDb = db;
     for (let i = 0; i < db.length; i++) db[i] = 10 * Math.log10(re[i] * re[i] + im[i] * im[i] + 1e-20);
     this.chordWindow = L;
+    // learn the room noise in each frequency while nobody plays
+    if (this.quiet && L === N) {
+      const a = this.slowLearned ? 1 - Math.exp(-1 / (60 * this.roomOpts.learn)) : 1, nz = this.slowNoiseDb;
+      for (let i = 0; i < nz.length; i++) nz[i] += (db[i] - nz[i]) * a;
+      this.slowLearned = true;
+    }
   }
 
   updateHarmony(dt, t) {
@@ -648,6 +782,7 @@ export class Features {
     }
     this.lastPlaying = t;
     if (!this.accFrames || count < 2 || mx <= 0) return;
+    if (this.room && this.accFrames < 3) return; // a mic hears clicks and knocks: a chord needs a few frames of sound
     // one note ringing: its overtones look like a chord, so don't name one
     if (this.singleAvg > o.singleNote) { this.setChord(null); this.lead = 0; return; }
 
@@ -689,7 +824,7 @@ export class Features {
 
 /** How each value is shown in the menu: [key, kind]. */
 export const FEATURE_GROUPS = [
-  ['Volume', [['volume', 'bar'], ['intensity', 'bar'], ['volumeDb', 'db'], ['playing', 'bool']]],
+  ['Volume', [['volume', 'bar'], ['intensity', 'bar'], ['volumeDb', 'db'], ['playing', 'bool'], ['boost', 'gain'], ['noiseDb', 'noise']]],
   ['Attack', [['attack', 'bar'], ['change', 'num'], ['attackStrength', 'bar'], ['attackSharpness', 'bar'], ['decay', 'bar'], ['sinceOnset', 'sec']]],
   ['Speed', [['speed', 'bar'], ['notesPerSec', 'num'], ['tempo', 'bpm'], ['regularity', 'bar']]],
   ['Pitch', [['note', 'text'], ['pitch', 'bar'], ['pitchHz', 'hz'], ['cents', 'cents'], ['clarity', 'bar'], ['vibrato', 'bar']]],
