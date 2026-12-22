@@ -182,7 +182,7 @@ export default {
       const a = this.amp[pc];
       if (!a) continue;
       active.push(pc);
-      // sin(k·x − phase) at evenly spaced x: turn a little arrow by the same angle each step
+      // sin(k*x - phase) at evenly spaced x: turn a little arrow by the same angle each step
       const dk = this.freq[pc] * K * step, a0 = -this.freq[pc] * K * ox - this.phase[pc];
       const cd = Math.cos(dk), sd = Math.sin(dk), o = pc * n, amp = a * scale;
       let s = Math.sin(a0), co = Math.cos(a0);

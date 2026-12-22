@@ -28,7 +28,7 @@ function rebuild() {
     input.feat = new Features(ctx, tap, { room: !!micSrc && $('room').checked }); // the tap isn't routed to speakers
     const ms = x => (x * 1000).toFixed(1) + ' ms';
     const feat = input.feat;
-    $('latWin').textContent = `${ms(256 / ctx.sampleRate)} level · ${ms(feat.fast.fftSize / ctx.sampleRate)} pitch · ${ms(feat.slow.fftSize / ctx.sampleRate)} chords`;
+    $('latWin').textContent = `${ms(256 / ctx.sampleRate)} level, ${ms(feat.fast.fftSize / ctx.sampleRate)} pitch, ${ms(feat.slow.fftSize / ctx.sampleRate)} chords`;
   }
   setStatus([micSrc && 'listening', useTrack && 'track'].filter(Boolean).join(' + ') || 'idle');
 }
