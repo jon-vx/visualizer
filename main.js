@@ -67,7 +67,7 @@ function frameLoop(now) {
   if (!panel.hidden && input.feat) {
     showLevel(f, now);
     if (++uiFrame % 3 === 0 && $('diag').open) showFeatures(f); // menu text doesn't need 60 fps
-    if (uiFrame % 15 === 0 && $('diag').open) $('latFrame').textContent = `${frameMs.toFixed(1)} ms (${Math.round(1000 / frameMs)} fps)` + (current.q ? ` · detail ${current.q.toFixed(1)}×` : '');
+    if (uiFrame % 15 === 0 && $('diag').open) $('latFrame').textContent = `${frameMs.toFixed(1)} ms (${Math.round(1000 / frameMs)} fps)` + (current.q ? `, detail ${current.q.toFixed(1)}×` : '');
   }
 }
 requestAnimationFrame(frameLoop);

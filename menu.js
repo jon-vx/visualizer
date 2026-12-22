@@ -6,7 +6,7 @@ export const panel = $('panel');
 
 export function setMsg(t, err) { $('msg').textContent = t; $('msg').className = err ? 'err' : ''; }
 
-// the state line at the top of the menu, e.g. "Listening · Track playing"
+// the state line at the top of the menu, e.g. "Listening, Track playing"
 let base = 'idle', trackState = ''; // base: idle / listening / track / listening + track / error (from input.js)
 export function setStatus(t) { base = t; drawStatus(); }
 export function setTrackState(t) { trackState = t; drawStatus(); } // '', 'playing' or 'paused'
@@ -14,7 +14,7 @@ function drawStatus() {
   const live = base.includes('listening');
   const state = base === 'error' ? 'error' : live ? 'live' : trackState === 'playing' ? 'track' : 'idle';
   $('status').textContent = base === 'error' ? 'Error'
-    : [live && 'Listening', trackState && 'Track ' + trackState].filter(Boolean).join(' · ') || 'Idle';
+    : [live && 'Listening', trackState && 'Track ' + trackState].filter(Boolean).join(', ') || 'Idle';
   $('status').dataset.state = panel.dataset.state = state; // the panel shows start or stop from this
 }
 
